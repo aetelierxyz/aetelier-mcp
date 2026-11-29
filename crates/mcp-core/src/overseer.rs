@@ -2,6 +2,7 @@ use anyhow::{Context, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::error::BackendError;
 use crate::retry::Retry;
 use crate::types::{CatalogFilter, DataAgentSpec};
 use crate::url::{id_seg, seg};
@@ -178,13 +179,10 @@ impl OverseerClient {
             self.retry.mutating(req).await
         }
         .context("overseer request")?;
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        if !status.is_success() {
-            return Err(
-                crate::error::BackendError::from_body("overseer", status.as_u16(), &text).into(),
-            );
+        if !resp.status().is_success() {
+            return Err(BackendError::from_response("overseer", resp).await.into());
         }
+        let text = resp.text().await.unwrap_or_default();
         serde_json::from_str(&text).context("parse overseer response")
     }
 }

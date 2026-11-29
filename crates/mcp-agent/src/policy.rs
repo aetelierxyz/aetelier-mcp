@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use anyhow::Result;
 use serde_json::{json, Value};
 
@@ -14,6 +16,7 @@ const SUPPORTED: &[(&str, &str)] = &[
 ];
 const DEPLOY_PREFERENCE: &[&str] = &["binance", "bybit", "okx", "kucoin", "gateio"];
 const TOLERANCE_LADDER: &[f64] = &[1e4, 5e4, 1e5, 5e5];
+const LONGEST_RETRY_AFTER_SECS: u64 = 30;
 
 pub async fn run(mcp: &mut McpClient, task: &str) -> Result<String> {
     let task_lc = task.to_lowercase();
@@ -58,12 +61,14 @@ pub async fn run(mcp: &mut McpClient, task: &str) -> Result<String> {
     let mut service_id = String::new();
     if do_deploy {
         let mut deployed = try_deploy(mcp, &deploy_exchange, &deploy_symbol, best_name).await;
-        if deployed.0.is_empty() && deploy_exchange != "binance" {
+        if matches!(deployed, Deployed::Failed(_)) && deploy_exchange != "binance" {
             println!("[adapt] deploy on {deploy_exchange} failed; falling back to binance BTCUSDT");
             deployed = try_deploy(mcp, "binance", "BTCUSDT", best_name).await;
         }
-        service_id = deployed.0;
-        report.deploy = deployed.1;
+        (service_id, report.deploy) = match deployed {
+            Deployed::Service { id, summary } => (id, summary),
+            Deployed::Blocked(summary) | Deployed::Failed(summary) => (String::new(), summary),
+        };
         if !service_id.is_empty() {
             let status = call(mcp, "collector_status", json!({ "service_id": service_id })).await;
             let st = status
@@ -111,39 +116,33 @@ pub async fn run(mcp: &mut McpClient, task: &str) -> Result<String> {
                 continue;
             }
             println!("[decide] trying fit dataset = {ds_name} ({ds_id})");
-            let mut attempt = call(mcp, "fit_hawkes", json!({ "dataset_id": ds_id })).await;
-            if attempt.get("fit_id").is_some() {
-                report.fit_tolerance = Some(1e3);
-            } else {
-                let err = attempt
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .unwrap_or("not converged");
-                if err.to_lowercase().contains("payment required") || err.contains("compute tokens")
-                {
-                    report.fit = format!("fit blocked by billing: {err}");
+            let tolerances =
+                std::iter::once(None).chain(TOLERANCE_LADDER.iter().copied().map(Some));
+            for tolerance in tolerances {
+                let mut args = json!({ "dataset_id": ds_id });
+                if let Some(tol) = tolerance {
+                    println!("[adapt] retry {ds_name} with tolerance={tol}");
+                    args["tolerance"] = json!(tol);
+                }
+                let attempt = call_retrying_once(mcp, "fit_hawkes", args).await;
+                if attempt.get("fit_id").is_some() {
+                    report.fit_tolerance = Some(tolerance.unwrap_or(1e3));
+                    fit = attempt;
+                    chosen = ds_name;
+                    break 'search;
+                }
+                if let Some(reason) = blocked(&attempt) {
+                    report.fit = format!("fit blocked: {reason}");
                     println!("[observe] {}", report.fit);
                     break 'search;
                 }
-                println!("[observe] default tolerance did not converge: {err}");
-                for tol in TOLERANCE_LADDER {
-                    println!("[adapt] retry {ds_name} with tolerance={tol}");
-                    attempt = call(
-                        mcp,
-                        "fit_hawkes",
-                        json!({ "dataset_id": ds_id, "tolerance": tol }),
-                    )
-                    .await;
-                    if attempt.get("fit_id").is_some() {
-                        report.fit_tolerance = Some(*tol);
-                        break;
-                    }
+                if tolerance.is_none() {
+                    let err = attempt
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("not converged");
+                    println!("[observe] default tolerance did not converge: {err}");
                 }
-            }
-            if attempt.get("fit_id").is_some() {
-                fit = attempt;
-                chosen = ds_name;
-                break 'search;
             }
             println!(
                 "[adapt] {ds_name} would not converge across the ladder; trying a smaller dataset"
@@ -192,13 +191,19 @@ pub async fn run(mcp: &mut McpClient, task: &str) -> Result<String> {
     Ok(report.render())
 }
 
+enum Deployed {
+    Service { id: String, summary: String },
+    Blocked(String),
+    Failed(String),
+}
+
 async fn try_deploy(
     mcp: &mut McpClient,
     exchange: &str,
     symbol: &str,
     colo_best: &str,
-) -> (String, String) {
-    let resp = call(
+) -> Deployed {
+    let resp = call_retrying_once(
         mcp,
         "deploy_collector",
         json!({
@@ -212,24 +217,87 @@ async fn try_deploy(
     .await;
     if let Some(sid) = resp.get("service_id").and_then(Value::as_str) {
         let bid = resp.get("binding_id").and_then(Value::as_str).unwrap_or("");
-        (
-            sid.to_string(),
-            format!(
+        return Deployed::Service {
+            id: sid.to_string(),
+            summary: format!(
                 "deployed {exchange} {symbol} (service={}, binding={})",
                 &sid[..8.min(sid.len())],
                 &bid[..8.min(bid.len())]
             ),
-        )
-    } else {
-        let err = resp
-            .get("error")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown error");
-        (
-            String::new(),
-            format!("deploy {exchange} {symbol} FAILED: {err}"),
-        )
+        };
     }
+    if let Some(reason) = blocked(&resp) {
+        return Deployed::Blocked(format!("deploy {exchange} {symbol} blocked: {reason}"));
+    }
+    let err = resp
+        .get("error")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown error");
+    Deployed::Failed(format!("deploy {exchange} {symbol} FAILED: {err}"))
+}
+
+async fn call_retrying_once(mcp: &mut McpClient, name: &str, args: Value) -> Value {
+    let reply = call(mcp, name, args.clone()).await;
+    let Some(wait) = retry_wait(&reply) else {
+        return reply;
+    };
+    println!(
+        "[adapt] {name} asked for a retry after {}s; waiting, then calling it once more",
+        wait.as_secs()
+    );
+    tokio::time::sleep(wait).await;
+    call(mcp, name, args).await
+}
+
+fn retry_wait(reply: &Value) -> Option<Duration> {
+    let secs = reply.get("retry_after").and_then(Value::as_u64)?;
+    let refused = reply.get("ok").and_then(Value::as_bool) == Some(false);
+    let waiting_cannot_clear_it = reply.get("http_status").and_then(Value::as_u64) == Some(402)
+        || matches!(
+            reply.get("category").and_then(Value::as_str),
+            Some("units" | "access")
+        );
+    (refused && !waiting_cannot_clear_it && secs <= LONGEST_RETRY_AFTER_SECS)
+        .then(|| Duration::from_secs(secs))
+}
+
+fn blocked(reply: &Value) -> Option<String> {
+    let text = |key: &str| reply.get(key).and_then(Value::as_str);
+    let count = |key: &str| reply.get(key).and_then(Value::as_u64);
+    let category = text("category");
+    let status = count("http_status");
+    let retry_after = count("retry_after");
+    let refused = reply.get("ok").and_then(Value::as_bool) == Some(false);
+    let stops = matches!(category, Some("units" | "access" | "cap"))
+        || matches!(status, Some(402 | 429))
+        || retry_after.is_some();
+    if !refused || !stops {
+        return None;
+    }
+    let lead = text("code").or(text("error")).unwrap_or("no code");
+    let mut parts = vec![lead.to_string()];
+    parts.extend(category.map(|category| format!("category {category}")));
+    parts.extend(status.map(|status| format!("HTTP {status}")));
+    if let (Some(need), Some(have)) = (count("need"), reply.get("have").and_then(Value::as_i64)) {
+        let kind = text("kind").unwrap_or("units");
+        parts.push(format!("need {need} {kind}, have {have}"));
+    }
+    match reply.get("topup") {
+        Some(Value::Null) => parts.push("no single bundle covers it".to_string()),
+        Some(topup) => parts.extend(topup.get("sku").and_then(Value::as_str).map(|sku| {
+            format!(
+                "buy {sku} ({} units, {} USDC)",
+                topup.get("units").and_then(Value::as_u64).unwrap_or(0),
+                topup
+                    .get("price_usdc")
+                    .and_then(Value::as_str)
+                    .unwrap_or("?")
+            )
+        })),
+        None => {}
+    }
+    parts.extend(retry_after.map(|secs| format!("retry after {secs}s")));
+    Some(parts.join("; "))
 }
 
 fn choose_deploy(task_lc: &str, ranked: &[String]) -> (String, String) {
@@ -419,5 +487,113 @@ impl ReportBuilder {
             self.forecast,
             self.cleanup,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_units_refusal_names_the_shortfall_and_the_bundle_that_clears_it() {
+        let reply = json!({
+            "ok": false,
+            "error": "overdex 402: this fit costs 2 compute tokens; your balance is 0",
+            "http_status": 402,
+            "code": "INSUFFICIENT_COMPUTE_TOKENS",
+            "category": "units",
+            "kind": "compute",
+            "need": 2,
+            "have": 0,
+            "topup": {
+                "sku": "compute_100",
+                "units": 100,
+                "price_usdc": "1.0",
+                "catalog_url": "https://aetelier.xyz/api/payments/catalog"
+            },
+            "docs_url": "https://aetelier.xyz/docs/help/errors/#insufficient-compute-tokens"
+        });
+        assert_eq!(
+            blocked(&reply).as_deref(),
+            Some("INSUFFICIENT_COMPUTE_TOKENS; category units; HTTP 402; need 2 compute, have 0; buy compute_100 (100 units, 1.0 USDC)")
+        );
+        let mut uncovered = reply.clone();
+        uncovered["topup"] = Value::Null;
+        assert!(blocked(&uncovered)
+            .unwrap()
+            .ends_with("need 2 compute, have 0; no single bundle covers it"));
+        let mut with_wait = reply.clone();
+        with_wait["retry_after"] = json!(5);
+        assert_eq!(retry_wait(&with_wait), None);
+    }
+
+    #[test]
+    fn a_short_retry_after_is_waited_out_once_and_only_a_second_refusal_stops_the_step() {
+        let busy = json!({ "ok": false, "error": "e", "http_status": 503, "code": "KEY_CHECK_UNAVAILABLE", "retry_after": 5 });
+        assert_eq!(retry_wait(&busy), Some(Duration::from_secs(5)));
+        assert_eq!(
+            blocked(&busy).as_deref(),
+            Some("KEY_CHECK_UNAVAILABLE; HTTP 503; retry after 5s")
+        );
+        let cap = json!({ "ok": false, "error": "e", "http_status": 429, "code": "FIT_MAX_PER_TENANT", "category": "cap", "retry_after": 30 });
+        assert_eq!(retry_wait(&cap), Some(Duration::from_secs(30)));
+        assert_eq!(
+            blocked(&cap).as_deref(),
+            Some("FIT_MAX_PER_TENANT; category cap; HTTP 429; retry after 30s")
+        );
+        assert_eq!(
+            retry_wait(&json!({ "ok": false, "http_status": 503 })),
+            None
+        );
+        assert_eq!(
+            retry_wait(&json!({ "fit_id": "f1", "retry_after": 5 })),
+            None
+        );
+    }
+
+    #[test]
+    fn access_refusals_and_long_waits_stop_the_step_at_once() {
+        let access = json!({ "ok": false, "error": "e", "http_status": 402, "code": "TIER_TOO_LOW", "category": "access", "retry_after": 5 });
+        assert_eq!(retry_wait(&access), None);
+        assert_eq!(
+            blocked(&access).as_deref(),
+            Some("TIER_TOO_LOW; category access; HTTP 402; retry after 5s")
+        );
+        let paid = json!({ "ok": false, "error": "e", "http_status": 402, "code": "CONCURRENT_CAP_REACHED", "category": "cap", "retry_after": 5 });
+        assert_eq!(retry_wait(&paid), None);
+        let later = json!({ "ok": false, "error": "e", "http_status": 429, "code": "RATE_LIMITED", "retry_after": 31 });
+        assert_eq!(retry_wait(&later), None);
+        assert_eq!(
+            blocked(&later).as_deref(),
+            Some("RATE_LIMITED; HTTP 429; retry after 31s")
+        );
+        let uncoded = json!({ "ok": false, "error": "overdex 402: payment required: this fit costs 2 compute tokens; your balance is 0", "http_status": 402 });
+        assert_eq!(
+            blocked(&uncoded).as_deref(),
+            Some("overdex 402: payment required: this fit costs 2 compute tokens; your balance is 0; HTTP 402")
+        );
+        assert_eq!(
+            blocked(&json!({ "ok": false, "http_status": 429 })).as_deref(),
+            Some("no code; HTTP 429")
+        );
+    }
+
+    #[test]
+    fn a_non_converged_fit_or_the_error_text_alone_leaves_the_ladder_running() {
+        let not_converged = json!({
+            "ok": false,
+            "error": "overdex 400: validation error: estimation did not produce a usable result: Not converged after 50000 iterations (gradient norm = 3e4)",
+            "http_status": 400
+        });
+        assert_eq!(blocked(&not_converged), None);
+        assert_eq!(retry_wait(&not_converged), None);
+        assert_eq!(
+            blocked(&json!({ "ok": false, "error": "payment required: compute tokens" })),
+            None
+        );
+        assert_eq!(
+            blocked(&json!({ "fit_id": "f1", "category": "units", "http_status": 402 })),
+            None
+        );
     }
 }

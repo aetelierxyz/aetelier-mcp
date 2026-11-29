@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use serde_json::Value;
 
+use crate::error::BackendError;
 use crate::retry::Retry;
 use crate::types::{FitParams, ForecastParams};
 use crate::url::id_seg;
@@ -85,13 +86,10 @@ impl OverdexClient {
     }
 
     async fn parse(resp: reqwest::Response) -> Result<Value> {
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        if !status.is_success() {
-            return Err(
-                crate::error::BackendError::from_body("overdex", status.as_u16(), &text).into(),
-            );
+        if !resp.status().is_success() {
+            return Err(BackendError::from_response("overdex", resp).await.into());
         }
+        let text = resp.text().await.unwrap_or_default();
         serde_json::from_str(&text).context("parse overdex response")
     }
 }

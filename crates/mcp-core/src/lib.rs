@@ -13,7 +13,7 @@ pub mod url;
 
 pub use clarion::ClarionClient;
 pub use config::Config;
-pub use error::{BackendError, MissingApiKey};
+pub use error::{BackendError, MissingApiKey, Topup};
 pub use overdex::OverdexClient;
 pub use overplex::OverplexClient;
 pub use overseer::OverseerClient;

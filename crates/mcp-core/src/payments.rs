@@ -168,18 +168,10 @@ pub fn refusal(error: &anyhow::Error) -> Value {
         return json!({ "ok": false, "error": error.to_string() });
     };
     let status = backend.status;
-    let text = match served_message(&backend.message) {
+    backend.refusal(match served_message(&backend.message) {
         Some(message) => format!("payments answered HTTP {status}: {message}"),
         None => format!("payments answered HTTP {status}"),
-    };
-    let mut reply = json!({ "ok": false, "error": text, "http_status": status });
-    if let Some(code) = &backend.code {
-        reply["code"] = json!(code);
-    }
-    if let Some(docs_url) = &backend.docs_url {
-        reply["docs_url"] = json!(docs_url);
-    }
-    reply
+    })
 }
 
 fn served_message(message: &str) -> Option<String> {
@@ -275,11 +267,10 @@ impl PaymentsClient {
             .idempotent(request)
             .await
             .context("payments unreachable")?;
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        if !status.is_success() {
-            return Err(BackendError::from_body("payments", status.as_u16(), &text).into());
+        if !resp.status().is_success() {
+            return Err(BackendError::from_response("payments", resp).await.into());
         }
+        let text = resp.text().await.unwrap_or_default();
         serde_json::from_str(&text).context("payments answered with invalid JSON")
     }
 }
