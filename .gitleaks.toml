@@ -1,0 +1,13 @@
+title = "aetelier-mcp"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Public Solana addresses: the Aetelier treasury, its USDC token account and the USDC mint"
+regexTarget = "secret"
+regexes = [
+  '''^74voCLtQkUTUU51pKC3zf38wCmbnE6rNmt284pWGsFNf$''',
+  '''^GKJmKAryG2nZEDVNz99CkM4LZwP5JAeGARq1zo5NBQHg$''',
+  '''^EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v$''',
+]
