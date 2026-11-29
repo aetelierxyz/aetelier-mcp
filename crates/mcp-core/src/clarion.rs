@@ -5,6 +5,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use crate::error::BackendError;
 use crate::retry::Retry;
 
 pub const SHA256_HEADER: &str = "x-aetelier-sha256";
@@ -295,12 +296,8 @@ impl ClarionClient {
             self.retry.mutating(req).await
         }
         .context("clarion request")?;
-        let status = resp.status();
-        if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
-            return Err(
-                crate::error::BackendError::from_body("clarion", status.as_u16(), &text).into(),
-            );
+        if !resp.status().is_success() {
+            return Err(BackendError::from_response("clarion", resp).await.into());
         }
         Ok(resp)
     }

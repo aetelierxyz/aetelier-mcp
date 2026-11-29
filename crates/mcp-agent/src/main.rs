@@ -13,9 +13,13 @@ tools. Do the user's steps in order. Call one tool at a time and read its result
 step. Rules: to check data health call stream_scorecard (symbols may contain a slash like \
 BTC/USDT — pass it as-is). To fit a model, call fit_hawkes with a dataset_id from list_datasets, \
 preferring a dataset whose data_type is \"trades\". If a fit result says it did not converge, call \
-fit_hawkes again on the same dataset with a larger tolerance (try 10000, then 50000). Always stop \
-the collector you deployed by calling stop_collector at the end. Do not invent tools or arguments. \
-Finish with a short plain-text summary (about five lines).";
+fit_hawkes again on the same dataset with a larger tolerance (try 10000, then 50000). A result \
+with ok false carries http_status and, when the service sends them, code, category, kind, need, \
+have, topup and retry_after: branch on code and category, never on the error text. A category, an \
+HTTP 402 or 429, or a retry_after is not a convergence problem: do not retry it with another \
+tolerance; report its code, need, have and topup.sku instead. Always stop the collector you \
+deployed by calling stop_collector at the end. Do not invent tools or arguments. Finish with a \
+short plain-text summary (about five lines).";
 
 const DEFAULT_TASK: &str = "Do these steps, then give a short summary:\n\
 1. Call platform_health.\n\

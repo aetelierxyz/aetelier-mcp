@@ -1,6 +1,8 @@
 use anyhow::{Context, Result};
 use serde_json::Value;
 
+use crate::error::BackendError;
+
 #[derive(Clone)]
 pub struct OverplexClient {
     base: String,
@@ -37,15 +39,10 @@ impl OverplexClient {
             .send()
             .await
             .context("overplex request")?;
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        if !status.is_success() {
-            let msg = serde_json::from_str::<Value>(&text)
-                .ok()
-                .and_then(|v| v["error"].as_str().map(str::to_string))
-                .unwrap_or(text);
-            anyhow::bail!("overplex {}: {}", status.as_u16(), msg);
+        if !resp.status().is_success() {
+            return Err(BackendError::from_response("overplex", resp).await.into());
         }
+        let text = resp.text().await.unwrap_or_default();
         serde_json::from_str(&text).context("overplex response was not JSON")
     }
 }

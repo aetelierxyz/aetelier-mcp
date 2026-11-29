@@ -28,8 +28,8 @@ use serde_json::{json, Value};
 
 use aetelier_mcp_core::payments::{self, AccountRead, HistoryQuery, TopupsQuery};
 use aetelier_mcp_core::{
-    colocation, CatalogFilter, Config, DataAgentSpec, Datatypes, FitParams, ForecastParams,
-    MissingApiKey, Platform,
+    colocation, BackendError, CatalogFilter, Config, DataAgentSpec, Datatypes, FitParams,
+    ForecastParams, MissingApiKey, Platform,
 };
 
 const DEFAULT_LISTEN: &str = "127.0.0.1:8330";
@@ -720,6 +720,9 @@ impl ServerHandler for AetelierMcp {
                  (completeness + quality), fit/serve Hawkes models, and request, check and \
                  download Clarion attestations of your traces. Backend errors come back as JSON \
                  so you can adapt — e.g. loosen the fit tolerance after a non-converged fit. \
+                 A refusal by a service is ok false with error and http_status, plus code, \
+                 category, kind, need, have, topup, docs_url and retry_after when it sends \
+                 them: branch on code, never on error. \
                  Units are never bought through this server: buy_units returns the payment \
                  terms and the aetelier-ledger-cli steps that buy them on your own machine, \
                  where your wallet key lives. topup_pricing reads prices and terms without a \
@@ -737,18 +740,14 @@ fn ok_json<T: serde::Serialize>(v: &T) -> Result<CallToolResult, McpError> {
 fn respond<T: serde::Serialize>(r: anyhow::Result<T>) -> Result<CallToolResult, McpError> {
     match r {
         Ok(v) => ok_json(&v),
-        Err(e) => {
-            let mut body = json!({ "ok": false, "error": e.to_string() });
-            if let Some(be) = e.downcast_ref::<aetelier_mcp_core::BackendError>() {
-                if let Some(code) = &be.code {
-                    body["code"] = json!(code);
-                }
-                if let Some(docs) = &be.docs_url {
-                    body["docs_url"] = json!(docs);
-                }
-            }
-            ok_json(&body)
-        }
+        Err(e) => ok_json(&refusal(&e)),
+    }
+}
+
+fn refusal(e: &anyhow::Error) -> Value {
+    match e.downcast_ref::<BackendError>() {
+        Some(backend) => backend.refusal(e.to_string()),
+        None => json!({ "ok": false, "error": e.to_string() }),
     }
 }
 
@@ -1168,6 +1167,54 @@ mod tests {
                 "error": "missing API key: send Authorization: Bearer <API key>",
                 "code": "API_KEY_MISSING"
             })
+        );
+    }
+
+    #[test]
+    fn a_tool_refusal_keeps_the_status_the_wait_the_code_and_the_shortfall() {
+        let backend = BackendError {
+            retry_after: Some(30),
+            ..BackendError::from_body(
+                "overdex",
+                402,
+                r#"{"code":"INSUFFICIENT_COMPUTE_TOKENS","error":"this fit costs 2 compute tokens; your balance is 0","category":"units","kind":"compute","need":2,"have":0,"topup":{"sku":"compute_100","units":100,"price_usdc":"1.0","catalog_url":"https://aetelier.xyz/api/payments/catalog"},"docs_url":"https://aetelier.xyz/docs/help/errors/#insufficient-compute-tokens"}"#,
+            )
+        };
+        let result = respond::<Value>(Err(backend.into())).unwrap();
+        assert_eq!(
+            reply(&serde_json::to_value(result).unwrap()),
+            json!({
+                "ok": false,
+                "error": "overdex 402: this fit costs 2 compute tokens; your balance is 0",
+                "http_status": 402,
+                "retry_after": 30,
+                "code": "INSUFFICIENT_COMPUTE_TOKENS",
+                "category": "units",
+                "kind": "compute",
+                "need": 2,
+                "have": 0,
+                "topup": {
+                    "sku": "compute_100",
+                    "units": 100,
+                    "price_usdc": "1.0",
+                    "catalog_url": "https://aetelier.xyz/api/payments/catalog"
+                },
+                "docs_url": "https://aetelier.xyz/docs/help/errors/#insufficient-compute-tokens"
+            })
+        );
+        let wrapped = anyhow::Error::from(BackendError::from_body(
+            "overseer",
+            429,
+            r#"{"code":"RATE_LIMITED","error":"too many requests"}"#,
+        ))
+        .context("overseer request");
+        assert_eq!(
+            refusal(&wrapped),
+            json!({ "ok": false, "error": "overseer request", "http_status": 429, "code": "RATE_LIMITED" })
+        );
+        assert_eq!(
+            refusal(&anyhow::anyhow!("overdex request")),
+            json!({ "ok": false, "error": "overdex request" })
         );
     }
 

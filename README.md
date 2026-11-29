@@ -86,13 +86,19 @@ and nowhere else: `balance` reads `GET /api/payments/entitlements` (`tokens`, `p
 `limit` (1 to 100), `before` and `signature`, and `history` `GET /api/payments/ledger` with
 `limit` (1 to 200) and `offset`. A memo outside `[A-Za-z0-9_-]`, an unknown state or a
 limit out of range is refused before any request. A refusal by the service returns
-`ok: false`, the error, its `http_status` and the service's `code`; a missing key returns
+`ok: false`, the error, its `http_status` and the refusal fields below; a missing key returns
 `ok: false` and `code: "API_KEY_MISSING"` with an error that names `AETELIER_API_KEY` over
 stdio and the bearer over HTTP.
 
 Backend errors come back as JSON (`{"ok":false,"error":...}`) rather than
 protocol errors, so an agent observes them and adapts — for example, loosening
-the fit tolerance after a non-converged Hawkes fit.
+the fit tolerance after a non-converged Hawkes fit. A refusal by any service also carries
+`http_status`, and each of these the service sent: `code`; `category`, which is `units`
+when more units clear it, `access` when no purchase does and `cap` for a limit; `kind`
+(`data` or `compute`); `need` and `have`, in units; `topup`, the smallest catalog bundle
+that covers the shortfall (`sku`, `units`, `price_usdc`, `catalog_url`), or `null` when no
+single bundle does; `docs_url`; and `retry_after`, the seconds its `Retry-After` header
+asks for. Branch on `code` and `category`, never on `error`.
 
 ## Configuration
 
@@ -111,13 +117,16 @@ one API key. The per-service URLs exist for running next to the services.
 | `AETELIER_MCP_ALLOWED_HOSTS` | `localhost,127.0.0.1,::1` | `Host` header values `aetelier-mcp serve` accepts |
 | `AETELIER_MCP_RETRY_ATTEMPTS` | `3` | Attempts per overseer, overdex, overwatch, Clarion or payments request, at least 1 |
 | `AETELIER_MCP_RETRY_BASE_MS` | `200` | Delay before the first retry, in milliseconds; it doubles for each retry after that |
-| `AETELIER_MCP_RETRY_MAX_MS` | `2000` | Longest delay between two attempts, in milliseconds |
+| `AETELIER_MCP_RETRY_MAX_MS` | `2000` | Longest backoff between two attempts, in milliseconds |
+| `AETELIER_MCP_RETRY_AFTER_MAX_MS` | `10000` | Longest `Retry-After` a read waits out before it retries, in milliseconds |
 
 A read (`GET`) is retried after a connection failure, a timeout or another request error,
-and on HTTP 5xx or 429. A write (`deploy_collector`, `collector_command`, `stop_collector`,
-`fit_hawkes`, `forecast_fit`, `clarion_request`) is retried only when the connection
-failed, never after a timeout or a 5xx, so a write that may have reached the service is
-not sent twice.
+and on HTTP 5xx or 429. A retry waits at least the `Retry-After` the answer carries; when
+that is longer than `AETELIER_MCP_RETRY_AFTER_MAX_MS`, the read is not retried and its
+refusal returns at once with `retry_after`. A write (`deploy_collector`, `collector_command`,
+`stop_collector`, `fit_hawkes`, `forecast_fit`, `clarion_request`) is retried only when the
+connection failed, never after a timeout, a 429 or a 5xx, so a write that may have reached
+the service is not sent twice.
 
 ## Build
 
@@ -221,7 +230,12 @@ decision from a tool result. Pass a custom task with `--task "<prompt>"`.
 Both paths exercise the same engagement: check health, pick the best-colocated
 exchange, register a remote BTC collector, audit governance on an established
 stream, fit a Hawkes model to a trades dataset (adapting the tolerance until it
-converges), forecast from the fit, and stop the collector.
+converges), forecast from the fit, and stop the collector. A refusal with a `category`, an
+HTTP 402 or 429, or a `retry_after` is not retried with another tolerance: it ends the fit or
+deploy step, and the report names its code, the shortfall and the bundle that covers it. The
+deterministic policy first waits out a `retry_after` of 30 s or less and calls the tool once
+more, unless the refusal is an HTTP 402 or its category is `units` or `access`; the step then
+ends only if the second answer is such a refusal too.
 
 A fit charges compute tokens against your account balance.
 
