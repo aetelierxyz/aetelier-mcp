@@ -1,0 +1,1330 @@
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use axum::extract::Request;
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::Router;
+use rmcp::{
+    handler::server::router::tool::ToolRouter,
+    handler::server::wrapper::Parameters,
+    model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig},
+    schemars,
+    service::RequestContext,
+    tool, tool_handler, tool_router,
+    transport::{
+        stdio,
+        streamable_http_server::{
+            session::never::NeverSessionManager, StreamableHttpServerConfig, StreamableHttpService,
+        },
+    },
+    ErrorData as McpError, RoleServer, ServerHandler, ServiceExt,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use aetelier_mcp_core::payments::{self, AccountRead, HistoryQuery, TopupsQuery};
+use aetelier_mcp_core::{
+    colocation, CatalogFilter, Config, DataAgentSpec, Datatypes, FitParams, ForecastParams,
+    MissingApiKey, Platform,
+};
+
+const DEFAULT_LISTEN: &str = "127.0.0.1:8330";
+const DEFAULT_ALLOWED_HOSTS: &str = "localhost,127.0.0.1,::1";
+const USAGE: &str = "usage: aetelier-mcp [serve [--listen <addr>]]";
+const API_KEY_MISSING: &str = "API_KEY_MISSING";
+const HTTP_MISSING_KEY: &str = "missing API key: send Authorization: Bearer <API key>";
+const STDIO_MISSING_KEY: &str =
+    "missing API key: set AETELIER_API_KEY to an API key from the webapp (Settings → Security)";
+
+#[derive(Clone)]
+struct AetelierMcp {
+    platform: Platform,
+    hosted: bool,
+    tool_router: ToolRouter<AetelierMcp>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct DeployCollectorArgs {
+    #[schemars(
+        description = "Exchange id, lowercase (e.g. \"binance\", \"coinbase\", \"kraken\")."
+    )]
+    exchange: String,
+    #[schemars(
+        description = "Symbols to collect — one worker each. Use the venue's native form\n(e.g. binance \"BTCUSDT\", coinbase \"BTC-USD\", kraken \"BTC/USD\")."
+    )]
+    symbols: Vec<String>,
+    #[serde(default)]
+    #[schemars(description = "\"spot\" (default), \"perpetual\", etc.")]
+    market_type: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Advisory: the colocation region this choice is based on.")]
+    region: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Collect an order book (default true).")]
+    orderbook: Option<bool>,
+    #[serde(default)]
+    #[schemars(description = "Order book depth (default 50).")]
+    orderbook_depth: Option<u32>,
+    #[serde(default)]
+    #[schemars(description = "Collect trades (default true).")]
+    trades: Option<bool>,
+    #[serde(default)]
+    #[schemars(description = "\"data\" (default, synchronized + parquet) or \"market\" (raw).")]
+    kind: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ServiceIdArg {
+    service_id: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct CommandArgs {
+    service_id: String,
+    #[schemars(description = "One of: task_pause, task_resume, binding_release, agent_restart.")]
+    kind: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ColocationArgs {
+    #[serde(default)]
+    #[schemars(
+        description = "Optional exchange filter; omit for all exchanges (ranked by score)."
+    )]
+    exchange: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct CatalogArgs {
+    #[serde(default)]
+    exchange: Option<String>,
+    #[serde(default)]
+    market_type: Option<String>,
+    #[serde(default)]
+    symbol: Option<String>,
+    #[serde(default)]
+    datatype: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Filter by presence: present | absent | stale.")]
+    presence: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ScorecardArgs {
+    exchange: String,
+    market_type: String,
+    #[schemars(
+        description = "Symbol as the platform records it — may contain a slash (e.g. \"BTC/USDT\")."
+    )]
+    symbol: String,
+    #[schemars(description = "orderbook | trades | funding | open_interest | liquidations.")]
+    datatype: String,
+    #[serde(default)]
+    #[schemars(description = "Recompute completeness live over this trailing window (seconds).")]
+    window_secs: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct FitArgs {
+    #[schemars(
+        description = "dataset_id from `list_datasets` (prefer a *trades* dataset for Hawkes)."
+    )]
+    dataset_id: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Convergence tolerance on the gradient infinity-norm. The server default\n(1e3) is tight for real data; loosen (e.g. 1e4, 5e4) if a fit reports\n\"Not converged\"."
+    )]
+    tolerance: Option<f64>,
+    #[serde(default)]
+    #[schemars(description = "Optimizer iteration cap (server default 50000).")]
+    max_iter: Option<usize>,
+    #[serde(default)]
+    #[schemars(description = "Train split fraction (server default 0.8).")]
+    train_ratio: Option<f64>,
+    #[serde(default)]
+    #[schemars(description = "Gradient-ascent step (server default 1e-2).")]
+    learning_rate: Option<f64>,
+    #[serde(default)]
+    seed: Option<u64>,
+    #[serde(default)]
+    #[schemars(
+        description = "Aggregate fills into taker orders before fitting. Omit to accept\nthe server default (on for trades); set false to fit the raw fills.\nA venue reports one row per resting order consumed, so several fills\nshare a timestamp; aggregating fits the taker order, not the fill."
+    )]
+    aggregate: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct FitIdArg {
+    fit_id: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ForecastArgs {
+    fit_id: String,
+    #[serde(default)]
+    #[schemars(description = "Steps to forecast (server default 50).")]
+    n_forecast: Option<usize>,
+    #[serde(default)]
+    #[schemars(description = "Monte-Carlo paths; >1 gives a p25/p75 band (server default 500).")]
+    mc_paths: Option<usize>,
+    #[serde(default)]
+    seed: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ClarionRequestArgs {
+    #[schemars(description = "Id of one of your completed traces, such as tr_0123456789ab")]
+    trace_id: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ClarionStatusArgs {
+    #[serde(default)]
+    #[schemars(description = "Request id from clarion_request; omit to list every request")]
+    request_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ClarionRecordArgs {
+    #[schemars(description = "record_id of a bound request, from clarion_status")]
+    record_id: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ClarionDownloadArgs {
+    #[schemars(description = "record_id of a bound request, from clarion_status")]
+    record_id: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Directory that receives <record_id>/; defaults to AETELIER_CLARION_DIR or clarion-records; ignored over HTTP, where nothing is written"
+    )]
+    dir: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct BuyUnitsArgs {
+    #[schemars(
+        description = "Bundle sku from the payments catalog, such as data_100 or compute_1000"
+    )]
+    sku: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ReceiptArgs {
+    #[schemars(
+        description = "Memo of one of your top-ups, from the memo: line of aetelier-ledger-cli buy or from topups; 1 to 64 characters of [A-Za-z0-9_-]"
+    )]
+    memo: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct TopupsArgs {
+    #[serde(default)]
+    #[schemars(
+        description = "Only top-ups in this state: open, expired, settling, settled or failed"
+    )]
+    state: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Top-ups per page, 1 to 100; the server default is 20")]
+    limit: Option<u32>,
+    #[serde(default)]
+    #[schemars(
+        description = "Only top-ups created before this RFC 3339 time; pass next_before from the previous page"
+    )]
+    before: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Only the top-up paid by this base58 Solana transaction signature")]
+    signature: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct HistoryArgs {
+    #[serde(default)]
+    #[schemars(description = "Entries per page, 1 to 200; the server default is 50")]
+    limit: Option<u32>,
+    #[serde(default)]
+    #[schemars(description = "Entries to skip, newest first; the server default is 0")]
+    offset: Option<u32>,
+}
+
+#[tool_router]
+impl AetelierMcp {
+    fn new(platform: Platform, hosted: bool) -> Self {
+        Self {
+            platform,
+            hosted,
+            tool_router: Self::tool_router(),
+        }
+    }
+
+    fn platform_for(&self, ctx: &RequestContext<RoleServer>) -> Platform {
+        match ctx
+            .extensions
+            .get::<axum::http::request::Parts>()
+            .and_then(|parts| bearer_token(&parts.headers))
+        {
+            Some(key) => self.platform.with_api_key(key),
+            None => self.platform.clone(),
+        }
+    }
+
+    #[tool(
+        description = "Reachability from this server: overseer liveness, your API key, and one read each from overdex-server, overwatch and overplex. Each value is ok, an HTTP status, an error, or skipped when no API key is set. Call first."
+    )]
+    async fn platform_health(
+        &self,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        ok_json(&self.platform_for(&ctx).health().await)
+    }
+
+    #[tool(description = "List the caller's deployed market-data collectors (services + status).")]
+    async fn list_collectors(
+        &self,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        respond(self.platform_for(&ctx).overseer.list_services().await)
+    }
+
+    #[tool(
+        description = "Register a remote (bring-your-own) market-data collector on an exchange. Returns service_id, binding_id and the agent JWT for running your own agent container against the gateway."
+    )]
+    async fn deploy_collector(
+        &self,
+        Parameters(a): Parameters<DeployCollectorArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let datatypes = Datatypes {
+            orderbook: a.orderbook.unwrap_or(true),
+            orderbook_depth: a.orderbook_depth.or(Some(50)),
+            trades: a.trades.unwrap_or(true),
+            ..Default::default()
+        };
+        let spec = DataAgentSpec {
+            exchange: a.exchange,
+            symbols: a.symbols,
+            market_type: a.market_type.unwrap_or_else(|| "spot".into()),
+            datatypes,
+            output_dir: None,
+            managed: false,
+            region: a.region,
+        };
+        let kind = a.kind.unwrap_or_else(|| "data".into());
+        respond(self.platform_for(&ctx).overseer.deploy(&spec, &kind).await)
+    }
+
+    #[tool(
+        description = "Get a collector's status (service + binding + recent commands) by service_id."
+    )]
+    async fn collector_status(
+        &self,
+        Parameters(a): Parameters<ServiceIdArg>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        respond(
+            self.platform_for(&ctx)
+                .overseer
+                .get_service(&a.service_id)
+                .await,
+        )
+    }
+
+    #[tool(
+        description = "Send a live command to a collector: task_pause, task_resume, binding_release, agent_restart."
+    )]
+    async fn collector_command(
+        &self,
+        Parameters(a): Parameters<CommandArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        respond(
+            self.platform_for(&ctx)
+                .overseer
+                .service_command(&a.service_id, &a.kind)
+                .await,
+        )
+    }
+
+    #[tool(
+        description = "Stop (operator-stop) a collector by service_id. Use this to clean up a collector you deployed."
+    )]
+    async fn stop_collector(
+        &self,
+        Parameters(a): Parameters<ServiceIdArg>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        respond(
+            self.platform_for(&ctx)
+                .overseer
+                .stop_service(&a.service_id)
+                .await,
+        )
+    }
+
+    #[tool(
+        description = "Health of a deployed collector by service_id: a top-line verdict (healthy | starting | degraded | silent) plus liveness (connected, heartbeat_age_s, ws_latency_ms) and data landing (rows_last_5m, last_row_age_s, expected_first_data_by). Answers 'is the collector I deployed actually producing data?' — a fresh deploy reads as 'starting' until data lands."
+    )]
+    async fn collector_health(
+        &self,
+        Parameters(a): Parameters<ServiceIdArg>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        respond(
+            self.platform_for(&ctx)
+                .collector_health(&a.service_id)
+                .await,
+        )
+    }
+
+    #[tool(
+        description = "Query the colocation oracle for the best AWS region per exchange, ranked by latency score. Omit exchange for all."
+    )]
+    async fn query_colocation(
+        &self,
+        Parameters(a): Parameters<ColocationArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let platform = self.platform_for(&ctx);
+        respond(colocation::query_colocation(&platform.overplex, a.exchange.as_deref()).await)
+    }
+
+    #[tool(
+        description = "List every deployable CEX option: the 12 supported venues with their native symbol format (with example), market types, valid orderbook depths and datatype availability. Consult this before deploy_collector."
+    )]
+    async fn list_cex_options(
+        &self,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        respond(self.platform_for(&ctx).overwatch.collector_options().await)
+    }
+
+    #[tool(
+        description = "Governance catalog of your collectors: every declared stream reconciled with observed reality (presence present|absent|stale). Optional filters."
+    )]
+    async fn governance_catalog(
+        &self,
+        Parameters(a): Parameters<CatalogArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let f = CatalogFilter {
+            exchange: a.exchange,
+            market_type: a.market_type,
+            symbol: a.symbol,
+            datatype: a.datatype,
+            presence: a.presence,
+        };
+        respond(
+            self.platform_for(&ctx)
+                .overseer
+                .governance_catalog(&f)
+                .await,
+        )
+    }
+
+    #[tool(
+        description = "Completeness + quality scorecard for one of your streams. window_secs recomputes completeness live over a trailing window, bounded by your plan. Symbols may contain a slash."
+    )]
+    async fn stream_scorecard(
+        &self,
+        Parameters(a): Parameters<ScorecardArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        respond(
+            self.platform_for(&ctx)
+                .overseer
+                .stream_scorecard(
+                    &a.exchange,
+                    &a.market_type,
+                    &a.symbol,
+                    &a.datatype,
+                    a.window_secs,
+                )
+                .await,
+        )
+    }
+
+    #[tool(
+        description = "Your recorded parquet datasets in the lake: one entry per binding, venue, market type, symbol and datatype, with file count, size and last write time."
+    )]
+    async fn governance_datasets(
+        &self,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        respond(self.platform_for(&ctx).overseer.governance_datasets().await)
+    }
+
+    #[tool(
+        description = "List fittable datasets (venue/symbol/datatype) with an opaque dataset_id each."
+    )]
+    async fn list_datasets(
+        &self,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        respond(self.platform_for(&ctx).overdex.datasets().await)
+    }
+
+    #[tool(description = "The fit price in compute tokens.")]
+    async fn fit_pricing(
+        &self,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        respond(self.platform_for(&ctx).overdex.pricing().await)
+    }
+
+    #[tool(
+        description = "Fit a univariate Hawkes process (MLE) to a dataset and persist it. Returns fitted params + diagnostics (the chart series are omitted; fetch with get_fit). A non-converged fit returns an error you can adapt to by loosening tolerance."
+    )]
+    async fn fit_hawkes(
+        &self,
+        Parameters(a): Parameters<FitArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let params = FitParams {
+            dataset_id: a.dataset_id,
+            tolerance: a.tolerance,
+            max_iter: a.max_iter,
+            train_ratio: a.train_ratio,
+            learning_rate: a.learning_rate,
+            seed: a.seed,
+            gap_threshold_secs: None,
+            aggregate: a.aggregate,
+        };
+        let r = self
+            .platform_for(&ctx)
+            .overdex
+            .create_fit(&params)
+            .await
+            .map(|mut v| {
+                if let Some(o) = v.as_object_mut() {
+                    o.remove("series");
+                }
+                v
+            });
+        respond(r)
+    }
+
+    #[tool(description = "List the caller's fit runs, newest first.")]
+    async fn list_fits(&self, ctx: RequestContext<RoleServer>) -> Result<CallToolResult, McpError> {
+        respond(self.platform_for(&ctx).overdex.list_fits().await)
+    }
+
+    #[tool(
+        description = "Fetch a persisted fit artifact (full, including chart series) by fit_id."
+    )]
+    async fn get_fit(
+        &self,
+        Parameters(a): Parameters<FitIdArg>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        respond(self.platform_for(&ctx).overdex.get_fit(&a.fit_id).await)
+    }
+
+    #[tool(
+        description = "Forecast event arrivals from a stored fit (median + p25/p75 band). Reproducible for a given seed."
+    )]
+    async fn forecast_fit(
+        &self,
+        Parameters(a): Parameters<ForecastArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let params = ForecastParams {
+            n_forecast: a.n_forecast,
+            mc_paths: a.mc_paths,
+            seed: a.seed,
+        };
+        respond(
+            self.platform_for(&ctx)
+                .overdex
+                .forecast(&a.fit_id, &params)
+                .await,
+        )
+    }
+
+    #[tool(
+        description = "Request a Clarion attestation (trace-completed.v1) of one of your completed traces. Returns the request; poll clarion_status until it is bound or failed. Asking again for the same trace returns the open or bound request."
+    )]
+    async fn clarion_request(
+        &self,
+        Parameters(a): Parameters<ClarionRequestArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        respond(self.platform_for(&ctx).clarion.request(&a.trace_id).await)
+    }
+
+    #[tool(
+        description = "Status of a Clarion request by request_id, or every request when it is omitted. Status moves requested, built, committed, revealed, bound; a bound request carries its record_id and on-chain window."
+    )]
+    async fn clarion_status(
+        &self,
+        Parameters(a): Parameters<ClarionStatusArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let platform = self.platform_for(&ctx);
+        match a.request_id {
+            Some(id) => respond(platform.clarion.status(&id).await),
+            None => respond(platform.clarion.requests().await),
+        }
+    }
+
+    #[tool(
+        description = "Server verification report of a bound Clarion record: layer 1 formulae, layer 2 chain, layer 3 artifacts, partial when files are withheld. A convenience; verify independently with clarion_download."
+    )]
+    async fn clarion_report(
+        &self,
+        Parameters(a): Parameters<ClarionRecordArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        respond(self.platform_for(&ctx).clarion.report(&a.record_id).await)
+    }
+
+    #[tool(
+        description = "Download a bound Clarion record into <dir>/<record_id>: attestation, released artifacts, withheld declaration and window snapshot, each checked against its sha256. Returns the paths, the withheld file names and the shell commands that clone and build aetelier-clarion v0.1.0 next to the record, read its window from a public RPC and verify it. Over HTTP nothing is written: it returns each file's URL and sha256, fetch commands that read AETELIER_API_KEY and check every file, and the same verify commands."
+    )]
+    async fn clarion_download(
+        &self,
+        Parameters(a): Parameters<ClarionDownloadArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let platform = self.platform_for(&ctx);
+        if self.hosted {
+            let public_url = platform.config.public_url.clone();
+            return respond(
+                platform
+                    .clarion
+                    .download_plan(&a.record_id, &public_url)
+                    .await,
+            );
+        }
+        let dir = PathBuf::from(a.dir.unwrap_or_else(|| platform.config.clarion_dir.clone()));
+        respond(platform.clarion.download(&a.record_id, &dir).await)
+    }
+
+    #[tool(
+        description = "Does not buy units, over stdio or HTTP: this server never signs or pays. Buying through MCP only happens locally, with aetelier-ledger-cli on the agent's own machine, where its wallet key lives. A security decision by the Aetelier team: Aetelier hosts no wallet keys. Returns the sku's bundle, the x402 payment terms and top-up status as served, and the CLI steps that buy it there. An unknown or invalid sku returns ok false with valid_skus and the same note.",
+        annotations(read_only_hint = true)
+    )]
+    async fn buy_units(
+        &self,
+        Parameters(a): Parameters<BuyUnitsArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        ok_json(&self.platform.payments.buy_guidance(&a.sku).await)
+    }
+
+    #[tool(
+        description = "Your unit balances and whether this account may buy units: tokens (data, compute, networking), plan, plan_status, tier and topup_allowed, from GET /api/payments/entitlements with your API key, as served.",
+        annotations(read_only_hint = true)
+    )]
+    async fn balance(&self, ctx: RequestContext<RoleServer>) -> Result<CallToolResult, McpError> {
+        self.account_reply(self.platform_for(&ctx), AccountRead::Balance)
+            .await
+    }
+
+    #[tool(
+        description = "Prices and payment terms for buying units, read without an API key: catalog from GET /api/payments/catalog (bundles, plans, prices) and topup_status from GET /payments/topup/status, whose payment block holds the x402 terms, each as served. A part that cannot be read is ok false with its http_status and code. Buys nothing.",
+        annotations(read_only_hint = true)
+    )]
+    async fn topup_pricing(&self) -> Result<CallToolResult, McpError> {
+        ok_json(&self.platform.payments.pricing().await)
+    }
+
+    #[tool(
+        description = "Your top-up limits from GET /api/payments/limits with your API key, as served: topup_allowed, cap_usdc, committed_usdc and remaining_usdc over window_hours with next_release_at, open_intents against open_intents_limit, and prepares_left.",
+        annotations(read_only_hint = true)
+    )]
+    async fn topup_limits(
+        &self,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        self.account_reply(self.platform_for(&ctx), AccountRead::Limits)
+            .await
+    }
+
+    #[tool(
+        description = "The receipt of one of your top-ups by memo, from GET /api/payments/topups/{memo} with your API key, as served: code and receipt (sku, kind, units, amount, payer, state open, expired, settling, settled or failed, signature and times). A memo outside [A-Za-z0-9_-] is refused before any request.",
+        annotations(read_only_hint = true)
+    )]
+    async fn receipt(
+        &self,
+        Parameters(a): Parameters<ReceiptArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        self.account_reply(self.platform_for(&ctx), AccountRead::Receipt(a.memo))
+            .await
+    }
+
+    #[tool(
+        description = "Your top-ups, newest first, from GET /api/payments/topups with your API key, as served: topups, each a code and receipt, and next_before. Filter by state or signature; page with limit and before, passing the previous page's next_before.",
+        annotations(read_only_hint = true)
+    )]
+    async fn topups(
+        &self,
+        Parameters(a): Parameters<TopupsArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let query = TopupsQuery {
+            state: a.state,
+            limit: a.limit,
+            before: a.before,
+            signature: a.signature,
+        };
+        self.account_reply(self.platform_for(&ctx), AccountRead::Topups(query))
+            .await
+    }
+
+    #[tool(
+        description = "Your unit ledger, newest first, from GET /api/payments/ledger with your API key, as served: entries (kind, delta, reason, created_at, and memo and signature for top-ups), total, limit and offset. Page with limit and offset.",
+        annotations(read_only_hint = true)
+    )]
+    async fn history(
+        &self,
+        Parameters(a): Parameters<HistoryArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let query = HistoryQuery {
+            limit: a.limit,
+            offset: a.offset,
+        };
+        self.account_reply(self.platform_for(&ctx), AccountRead::History(query))
+            .await
+    }
+
+    async fn account_reply(
+        &self,
+        platform: Platform,
+        read: AccountRead,
+    ) -> Result<CallToolResult, McpError> {
+        let reply = match platform.payments.account(&read).await {
+            Ok(served) => served,
+            Err(error) if error.is::<MissingApiKey>() => missing_api_key(self.hosted),
+            Err(error) => payments::refusal(&error),
+        };
+        ok_json(&reply)
+    }
+}
+
+#[tool_handler(router = self.tool_router)]
+impl ServerHandler for AetelierMcp {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new(
+                "aetelier-mcp",
+                env!("CARGO_PKG_VERSION"),
+            ))
+            .with_instructions(
+                "Operate the Aetelier market-data platform with your API key: deploy and manage \
+                 data collectors, query the exchange colocation oracle, audit data governance \
+                 (completeness + quality), fit/serve Hawkes models, and request, check and \
+                 download Clarion attestations of your traces. Backend errors come back as JSON \
+                 so you can adapt — e.g. loosen the fit tolerance after a non-converged fit. \
+                 Units are never bought through this server: buy_units returns the payment \
+                 terms and the aetelier-ledger-cli steps that buy them on your own machine, \
+                 where your wallet key lives. topup_pricing reads prices and terms without a \
+                 key; balance, topup_limits, receipt, topups and history read your own account.",
+            )
+    }
+}
+
+fn ok_json<T: serde::Serialize>(v: &T) -> Result<CallToolResult, McpError> {
+    let s = serde_json::to_string_pretty(v)
+        .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+    Ok(CallToolResult::success(vec![ContentBlock::text(s)]))
+}
+
+fn respond<T: serde::Serialize>(r: anyhow::Result<T>) -> Result<CallToolResult, McpError> {
+    match r {
+        Ok(v) => ok_json(&v),
+        Err(e) => {
+            let mut body = json!({ "ok": false, "error": e.to_string() });
+            if let Some(be) = e.downcast_ref::<aetelier_mcp_core::BackendError>() {
+                if let Some(code) = &be.code {
+                    body["code"] = json!(code);
+                }
+                if let Some(docs) = &be.docs_url {
+                    body["docs_url"] = json!(docs);
+                }
+            }
+            ok_json(&body)
+        }
+    }
+}
+
+fn missing_api_key(hosted: bool) -> Value {
+    json!({
+        "ok": false,
+        "error": if hosted { HTTP_MISSING_KEY } else { STDIO_MISSING_KEY },
+        "code": API_KEY_MISSING,
+    })
+}
+
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, token) = value.trim().split_once(' ')?;
+    let token = token.trim();
+    (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
+}
+
+async fn require_api_key(request: Request, next: Next) -> Response {
+    if bearer_token(request.headers()).is_some() {
+        return next.run(request).await;
+    }
+    (
+        StatusCode::UNAUTHORIZED,
+        [(header::WWW_AUTHENTICATE, "Bearer")],
+        axum::Json(missing_api_key(true)),
+    )
+        .into_response()
+}
+
+fn listen_addr(args: &[String], env: Option<String>) -> anyhow::Result<SocketAddr> {
+    let raw = match args {
+        [] => env.unwrap_or_else(|| DEFAULT_LISTEN.to_string()),
+        [flag, addr] if flag == "--listen" => addr.clone(),
+        _ => anyhow::bail!("{USAGE}"),
+    };
+    raw.parse()
+        .map_err(|e| anyhow::anyhow!("invalid listen address {raw:?}: {e}"))
+}
+
+fn allowed_hosts(env: Option<String>) -> Vec<String> {
+    let split = |raw: &str| -> Vec<String> {
+        raw.split(',')
+            .map(str::trim)
+            .filter(|host| !host.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    let hosts = split(env.as_deref().unwrap_or(DEFAULT_ALLOWED_HOSTS));
+    if hosts.is_empty() {
+        split(DEFAULT_ALLOWED_HOSTS)
+    } else {
+        hosts
+    }
+}
+
+fn http_router(
+    platform: Platform,
+    hosts: Vec<String>,
+) -> (
+    Router,
+    rmcp::transport::streamable_http_server::StreamableHttpServerConfig,
+) {
+    let mut config = StreamableHttpServerConfig::default().with_allowed_hosts(hosts);
+    config.legacy_session_mode = false;
+    let service = StreamableHttpService::new(
+        move || Ok(AetelierMcp::new(platform.clone(), true)),
+        Arc::new(NeverSessionManager::default()),
+        config.clone(),
+    );
+    let router = Router::new()
+        .route_service("/mcp", service)
+        .route_layer(middleware::from_fn(require_api_key))
+        .route("/healthz", get(|| async { "ok" }));
+    (router, config)
+}
+
+async fn serve_stdio() -> anyhow::Result<()> {
+    let service = AetelierMcp::new(Platform::from_env(), false)
+        .serve(stdio())
+        .await?;
+    service.waiting().await?;
+    Ok(())
+}
+
+async fn serve_http(addr: SocketAddr) -> anyhow::Result<()> {
+    let mut config = Config::from_env();
+    config.api_key.clear();
+    let hosts = allowed_hosts(std::env::var("AETELIER_MCP_ALLOWED_HOSTS").ok());
+    let (router, http_config) = http_router(Platform::new(config), hosts);
+    let cancel = http_config.cancellation_token.clone();
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    tracing::info!(%addr, "aetelier-mcp listening");
+    axum::serve(listener, router)
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            cancel.cancel();
+        })
+        .await?;
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let interrupt = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut signal) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            signal.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = interrupt => {}
+        _ = terminate => {}
+    }
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        None => serve_stdio().await,
+        Some("serve") => {
+            serve_http(listen_addr(
+                &args[1..],
+                std::env::var("AETELIER_MCP_LISTEN").ok(),
+            )?)
+            .await
+        }
+        Some("--version") | Some("-V") => {
+            println!("aetelier-mcp {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        Some(_) => anyhow::bail!("{USAGE}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request as HttpRequest;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    use tower::ServiceExt as _;
+
+    fn platform() -> Platform {
+        Platform::new(Config::from_lookup(|name| {
+            (name == "AETELIER_URL").then(|| "http://127.0.0.1:9".to_string())
+        }))
+    }
+
+    fn router() -> Router {
+        http_router(platform(), vec!["aetelier.xyz".into()]).0
+    }
+
+    fn mcp_post(body: Value, key: Option<&str>) -> HttpRequest<Body> {
+        let mut req = HttpRequest::post("/mcp")
+            .header(header::HOST, "aetelier.xyz")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "application/json, text/event-stream");
+        if let Some(key) = key {
+            req = req.header(header::AUTHORIZATION, format!("Bearer {key}"));
+        }
+        req.body(Body::from(body.to_string())).unwrap()
+    }
+
+    async fn rpc_result(resp: Response) -> Value {
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        let json = text
+            .lines()
+            .find_map(|line| line.strip_prefix("data:"))
+            .map(str::trim)
+            .unwrap_or(text.trim());
+        let message: Value = serde_json::from_str(json).unwrap();
+        message["result"].clone()
+    }
+
+    fn initialize() -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": { "name": "test", "version": "0" }
+            }
+        })
+    }
+
+    #[test]
+    fn the_server_exposes_twenty_nine_tools() {
+        assert_eq!(AetelierMcp::tool_router().list_all().len(), 29);
+    }
+
+    #[test]
+    fn buy_units_is_read_only_and_says_it_does_not_buy() {
+        let tool = AetelierMcp::tool_router()
+            .list_all()
+            .into_iter()
+            .find(|tool| tool.name == "buy_units")
+            .unwrap();
+        let description = tool.description.as_deref().unwrap_or_default();
+        assert!(description.starts_with("Does not buy units"));
+        assert!(description.contains("Aetelier hosts no wallet keys"));
+        let annotations = tool.annotations.as_ref().unwrap();
+        assert_eq!(annotations.read_only_hint, Some(true));
+    }
+
+    fn buy_units_call(sku: &str) -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "buy_units", "arguments": { "sku": sku } }
+        })
+    }
+
+    async fn stdio_result(call: Value) -> Value {
+        stdio_result_with(platform(), call).await
+    }
+
+    async fn stdio_result_with(platform: Platform, call: Value) -> Value {
+        let (client, server) = tokio::io::duplex(1 << 20);
+        tokio::spawn(async move {
+            if let Ok(running) = AetelierMcp::new(platform, false).serve(server).await {
+                let _ = running.waiting().await;
+            }
+        });
+        let (read, mut write) = tokio::io::split(client);
+        let initialized = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+        for message in [initialize(), initialized, call.clone()] {
+            write
+                .write_all(format!("{message}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+        let mut lines = tokio::io::BufReader::new(read).lines();
+        while let Some(line) = lines.next_line().await.unwrap() {
+            let message: Value = serde_json::from_str(&line).unwrap();
+            if message["id"] == call["id"] {
+                return message["result"].clone();
+            }
+        }
+        panic!("the stdio transport closed before answering {call}");
+    }
+
+    #[tokio::test]
+    async fn buy_units_answers_the_same_over_the_stdio_transport_and_http() {
+        for sku in ["data_100", "data 100"] {
+            let stdio = stdio_result(buy_units_call(sku)).await;
+            let http = rpc_result(
+                router()
+                    .oneshot(mcp_post(buy_units_call(sku), Some("k")))
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(stdio, http, "{sku}");
+            let text = stdio["content"][0]["text"].as_str().unwrap();
+            let reply: Value = serde_json::from_str(text).unwrap();
+            assert_eq!(reply["purchase"], "not_performed", "{sku}");
+            assert_eq!(reply["reason"], "buying_is_local_only", "{sku}");
+            assert_eq!(reply["note"], aetelier_mcp_core::payments::NOTE, "{sku}");
+        }
+    }
+
+    #[tokio::test]
+    async fn http_buy_units_answers_without_buying_and_never_echoes_the_callers_key() {
+        let result = rpc_result(
+            router()
+                .oneshot(mcp_post(buy_units_call("data_100"), Some("caller-secret")))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(!text.contains("caller-secret"));
+        let reply: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(reply["purchase"], "not_performed");
+        assert_eq!(reply["note"], aetelier_mcp_core::payments::NOTE);
+        assert_eq!(
+            reply["payment_terms"],
+            json!({ "unavailable": "payments unreachable" })
+        );
+        let steps = reply["cli_steps"].as_array().unwrap();
+        let buy = steps.last().unwrap()["run"].as_array().unwrap();
+        assert!(buy
+            .last()
+            .and_then(Value::as_str)
+            .unwrap()
+            .starts_with("aetelier-ledger-cli buy data_100 --network mainnet --yes"));
+    }
+
+    const READ_TOOLS: [&str; 6] = [
+        "balance",
+        "topup_pricing",
+        "topup_limits",
+        "receipt",
+        "topups",
+        "history",
+    ];
+    const MEMO: &str = "00000000000040008000000000000001";
+
+    fn keyed_platform(key: &str) -> Platform {
+        Platform::new(Config::from_lookup(|name| match name {
+            "AETELIER_URL" => Some("http://127.0.0.1:9".to_string()),
+            "AETELIER_API_KEY" => Some(key.to_string()),
+            _ => None,
+        }))
+    }
+
+    fn tool_call(name: &str, arguments: Value) -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": arguments }
+        })
+    }
+
+    fn reply(result: &Value) -> Value {
+        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+
+    fn unreachable() -> Value {
+        json!({ "ok": false, "error": "payments unreachable" })
+    }
+
+    fn refused(error: &str) -> Value {
+        json!({ "ok": false, "error": error })
+    }
+
+    fn payment_reads() -> Vec<(Value, Value)> {
+        vec![
+            (tool_call("balance", json!({})), unreachable()),
+            (
+                tool_call("topup_pricing", json!({})),
+                json!({ "catalog": unreachable(), "topup_status": unreachable() }),
+            ),
+            (tool_call("topup_limits", json!({})), unreachable()),
+            (tool_call("receipt", json!({ "memo": MEMO })), unreachable()),
+            (
+                tool_call(
+                    "topups",
+                    json!({ "state": "settled", "limit": 5, "before": "2025-01-31T23:59:59Z" }),
+                ),
+                unreachable(),
+            ),
+            (
+                tool_call("history", json!({ "limit": 10, "offset": 20 })),
+                unreachable(),
+            ),
+            (
+                tool_call("receipt", json!({ "memo": "../limits" })),
+                refused("invalid memo: 1 to 64 characters of [A-Za-z0-9_-], as aetelier-ledger-cli buy prints it on its memo: line"),
+            ),
+            (
+                tool_call("topups", json!({ "state": "refunded" })),
+                refused("invalid state: one of open, expired, settling, settled, failed"),
+            ),
+            (
+                tool_call("topups", json!({ "limit": 0 })),
+                refused("invalid limit 0: 1 to 100"),
+            ),
+            (
+                tool_call("history", json!({ "limit": 201 })),
+                refused("invalid limit 201: 1 to 200"),
+            ),
+        ]
+    }
+
+    #[test]
+    fn the_payment_read_tools_are_read_only() {
+        let tools = AetelierMcp::tool_router().list_all();
+        for name in READ_TOOLS {
+            let tool = tools
+                .iter()
+                .find(|tool| tool.name == name)
+                .unwrap_or_else(|| panic!("no tool {name}"));
+            let annotations = tool.annotations.as_ref().unwrap();
+            assert_eq!(annotations.read_only_hint, Some(true), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_missing_key_names_aetelier_api_key_over_stdio_and_the_bearer_over_http() {
+        assert_eq!(
+            missing_api_key(false),
+            json!({
+                "ok": false,
+                "error": "missing API key: set AETELIER_API_KEY to an API key from the webapp (Settings → Security)",
+                "code": "API_KEY_MISSING"
+            })
+        );
+        assert_eq!(
+            missing_api_key(true),
+            json!({
+                "ok": false,
+                "error": "missing API key: send Authorization: Bearer <API key>",
+                "code": "API_KEY_MISSING"
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn keyed_reads_over_stdio_without_a_key_name_aetelier_api_key() {
+        for (call, expected) in payment_reads() {
+            let without_key = if expected == unreachable() {
+                missing_api_key(false)
+            } else {
+                expected
+            };
+            assert_eq!(
+                reply(&stdio_result(call.clone()).await),
+                without_key,
+                "{call}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn payment_reads_answer_the_same_over_stdio_and_http_and_never_echo_the_key() {
+        let key = "caller-secret-key";
+        let mut runs = Vec::new();
+        for (call, expected) in payment_reads() {
+            runs.push(tokio::spawn(async move {
+                let stdio = stdio_result_with(keyed_platform(key), call.clone()).await;
+                let http = rpc_result(
+                    router()
+                        .oneshot(mcp_post(call.clone(), Some(key)))
+                        .await
+                        .unwrap(),
+                )
+                .await;
+                (call, expected, stdio, http)
+            }));
+        }
+        for run in runs {
+            let (call, expected, stdio, http) = run.await.unwrap();
+            assert_eq!(stdio, http, "{call}");
+            assert!(!stdio.to_string().contains(key), "{call}");
+            assert_eq!(reply(&stdio), expected, "{call}");
+        }
+    }
+
+    #[test]
+    fn bearer_tokens_are_read_case_insensitively_and_trimmed() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, "bearer  abc ".parse().unwrap());
+        assert_eq!(bearer_token(&headers), Some("abc"));
+        headers.insert(header::AUTHORIZATION, "Basic abc".parse().unwrap());
+        assert_eq!(bearer_token(&headers), None);
+        headers.insert(header::AUTHORIZATION, "Bearer ".parse().unwrap());
+        assert_eq!(bearer_token(&headers), None);
+        assert_eq!(bearer_token(&HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn the_listen_address_comes_from_the_flag_then_the_environment_then_the_default() {
+        let parse = |s: &str| s.parse::<SocketAddr>().unwrap();
+        assert_eq!(listen_addr(&[], None).unwrap(), parse(DEFAULT_LISTEN));
+        assert_eq!(
+            listen_addr(&[], Some("0.0.0.0:9000".into())).unwrap(),
+            parse("0.0.0.0:9000")
+        );
+        assert_eq!(
+            listen_addr(
+                &["--listen".into(), "0.0.0.0:8330".into()],
+                Some("192.0.2.1:1".into())
+            )
+            .unwrap(),
+            parse("0.0.0.0:8330")
+        );
+        assert!(listen_addr(&["--port".into()], None).is_err());
+        assert!(listen_addr(&[], Some("nope".into())).is_err());
+    }
+
+    #[test]
+    fn allowed_hosts_split_on_commas_and_default_to_loopback() {
+        assert_eq!(
+            allowed_hosts(Some(" aetelier.xyz, localhost ,".into())),
+            vec!["aetelier.xyz", "localhost"]
+        );
+        assert_eq!(allowed_hosts(None), vec!["localhost", "127.0.0.1", "::1"]);
+        assert_eq!(
+            allowed_hosts(Some(" , ".into())),
+            vec!["localhost", "127.0.0.1", "::1"]
+        );
+    }
+
+    #[tokio::test]
+    async fn http_refuses_a_request_without_an_api_key() {
+        let resp = router()
+            .oneshot(mcp_post(initialize(), None))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(resp.headers()[header::WWW_AUTHENTICATE], "Bearer");
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body, missing_api_key(true));
+    }
+
+    #[tokio::test]
+    async fn http_health_needs_no_key() {
+        let resp = router()
+            .oneshot(HttpRequest::get("/healthz").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn http_refuses_a_host_outside_the_allow_list() {
+        let mut req = mcp_post(initialize(), Some("k"));
+        req.headers_mut()
+            .insert(header::HOST, "attacker.test".parse().unwrap());
+        let resp = router().oneshot(req).await.unwrap();
+        assert!(resp.status().is_client_error(), "{}", resp.status());
+    }
+
+    #[tokio::test]
+    async fn http_initializes_and_lists_every_tool_for_a_keyed_caller() {
+        let init = rpc_result(
+            router()
+                .oneshot(mcp_post(initialize(), Some("k")))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(init["serverInfo"]["name"], "aetelier-mcp");
+        let list = rpc_result(
+            router()
+                .oneshot(mcp_post(
+                    json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+                    Some("k"),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(list["tools"].as_array().map(Vec::len), Some(29));
+    }
+
+    #[tokio::test]
+    async fn http_tools_run_with_the_callers_key_and_not_the_servers() {
+        let call = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "platform_health", "arguments": {} }
+        });
+        let result = rpc_result(router().oneshot(mcp_post(call, Some("k"))).await.unwrap()).await;
+        let text = result["content"][0]["text"].as_str().unwrap();
+        let health: Value = serde_json::from_str(text).unwrap();
+        assert_ne!(health["api_key"], aetelier_mcp_core::NO_API_KEY);
+        assert!(health["api_key"].as_str().unwrap().starts_with("error"));
+    }
+}

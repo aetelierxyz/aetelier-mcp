@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "aetelier": {
+      "command": "/absolute/path/to/aetelier-mcp",
+      "env": {
+        "AETELIER_API_KEY": "<your-api-key>",
+        "RUST_LOG": "warn"
+      }
+    },
+    "aetelier-hosted": {
+      "type": "http",
+      "url": "https://aetelier.xyz/mcp",
+      "headers": {
+        "Authorization": "Bearer <your-api-key>"
+      }
+    }
+  }
+}
