@@ -27,9 +27,10 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use aetelier_mcp_core::payments::{self, AccountRead, HistoryQuery, TopupsQuery};
+use aetelier_mcp_core::signals::{add_stream_connection, add_stream_connections};
 use aetelier_mcp_core::{
-    colocation, BackendError, CatalogFilter, Config, DataAgentSpec, Datatypes, FitParams,
-    ForecastParams, MissingApiKey, Platform,
+    colocation, BackendError, CatalogFilter, Config, CreateEndpoint, DataAgentSpec, Datatypes,
+    FitParams, ForecastParams, MissingApiKey, Platform, ReplayWindow, SignalMode,
 };
 
 const DEFAULT_LISTEN: &str = "127.0.0.1:8330";
@@ -249,6 +250,51 @@ struct HistoryArgs {
     #[serde(default)]
     #[schemars(description = "Entries to skip, newest first; the server default is 0")]
     offset: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum SignalModeArg {
+    Replay,
+    Live,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct SignalsCreateArgs {
+    #[schemars(
+        description = "replay: score a past window of recorded trades; live: score upcoming trades from your running collectors"
+    )]
+    mode: SignalModeArg,
+    #[schemars(
+        description = "swarm_id of a converged run you own; its consensus kernel and per-venue baselines are the trained model"
+    )]
+    source_swarm_id: String,
+    #[serde(default)]
+    #[schemars(description = "replay only: window start, UTC epoch microseconds")]
+    t0_us: Option<u64>,
+    #[serde(default)]
+    #[schemars(description = "replay only: window end, exclusive, UTC epoch microseconds")]
+    t1_us: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct EndpointIdArg {
+    #[schemars(description = "endpoint_id from signals_create or signals_list")]
+    endpoint_id: String,
+}
+
+fn create_endpoint_body(a: SignalsCreateArgs) -> CreateEndpoint {
+    CreateEndpoint {
+        source_swarm_id: a.source_swarm_id,
+        mode: match a.mode {
+            SignalModeArg::Replay => SignalMode::Replay,
+            SignalModeArg::Live => SignalMode::Live,
+        },
+        replay: match (a.t0_us, a.t1_us) {
+            (Some(t0_us), Some(t1_us)) => Some(ReplayWindow { t0_us, t1_us }),
+            _ => None,
+        },
+    }
 }
 
 #[tool_router]
@@ -692,6 +738,86 @@ impl AetelierMcp {
             .await
     }
 
+    #[tool(
+        description = "Start a signal endpoint from a converged run you own: it scores trades with the run's trained consensus kernel and per-venue baselines. mode replay scores the window t0_us to t1_us of recorded trades, at most 6 hours by default, for one charge of 10 compute tokens. mode live scores new trades as your collectors write them: every venue of the run must be a running collector binding that writes at least every 30 s, else a VENUE_* refusal; it costs 10 compute tokens per UTC day, the first at creation, and a day that cannot be charged pauses it. At most 3 open endpoints per account, paused ones included; stop one to free a slot. Returns the endpoint and stream: connect to stream.url yourself over WebSocket with subprotocol aetelier.signals.v1 and your API key as Authorization: Bearer; this server never reads the stream. If the call fails without an answer, check signals_list before calling it again."
+    )]
+    async fn signals_create(
+        &self,
+        Parameters(a): Parameters<SignalsCreateArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let platform = self.platform_for(&ctx);
+        let created = platform.signals.create(&create_endpoint_body(a)).await;
+        respond(with_stream(&platform, created))
+    }
+
+    #[tool(
+        description = "One of your signal endpoints by endpoint_id: mode, status (active, degraded, paused, ended), pause_reason (user, insufficient_compute, venues_stale), model_version, source run, venues, replay window, and stream, the details to connect to its stream yourself.",
+        annotations(read_only_hint = true)
+    )]
+    async fn signals_status(
+        &self,
+        Parameters(a): Parameters<EndpointIdArg>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let platform = self.platform_for(&ctx);
+        let endpoint = platform.signals.get(&a.endpoint_id).await;
+        respond(with_stream(&platform, endpoint))
+    }
+
+    #[tool(
+        description = "Your account's signal endpoints, each with its status and stream connection details. Endpoints created with any API key of your account are listed; other accounts' endpoints never are.",
+        annotations(read_only_hint = true)
+    )]
+    async fn signals_list(
+        &self,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let platform = self.platform_for(&ctx);
+        let list = platform.signals.list().await;
+        respond(list.map(|mut list| {
+            add_stream_connections(&platform.config.signals_url, &mut list);
+            list
+        }))
+    }
+
+    #[tool(
+        description = "Pause one of your live signal endpoints by endpoint_id: scoring and the daily charge stop until signals_resume. The endpoint_id and stream stay the same, and it still counts toward the 3 open endpoints. A replay cannot be paused."
+    )]
+    async fn signals_pause(
+        &self,
+        Parameters(a): Parameters<EndpointIdArg>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let platform = self.platform_for(&ctx);
+        let paused = platform.signals.pause(&a.endpoint_id).await;
+        respond(with_stream(&platform, paused))
+    }
+
+    #[tool(
+        description = "Resume one of your paused live signal endpoints by endpoint_id, whether you paused it or the service did (pause_reason insufficient_compute or venues_stale). The current UTC day is charged first unless already paid, 10 compute tokens, and the call is refused without the balance. Returns the endpoint and stream."
+    )]
+    async fn signals_resume(
+        &self,
+        Parameters(a): Parameters<EndpointIdArg>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let platform = self.platform_for(&ctx);
+        let resumed = platform.signals.resume(&a.endpoint_id).await;
+        respond(with_stream(&platform, resumed))
+    }
+
+    #[tool(
+        description = "Stop one of your signal endpoints by endpoint_id: it is deleted and its stream closes. Final: a stopped endpoint cannot be resumed; create a new one."
+    )]
+    async fn signals_stop(
+        &self,
+        Parameters(a): Parameters<EndpointIdArg>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        respond(self.platform_for(&ctx).signals.delete(&a.endpoint_id).await)
+    }
+
     async fn account_reply(
         &self,
         platform: Platform,
@@ -726,7 +852,12 @@ impl ServerHandler for AetelierMcp {
                  Units are never bought through this server: buy_units returns the payment \
                  terms and the aetelier-ledger-cli steps that buy them on your own machine, \
                  where your wallet key lives. topup_pricing reads prices and terms without a \
-                 key; balance, topup_limits, receipt, topups and history read your own account.",
+                 key; balance, topup_limits, receipt, topups and history read your own account. \
+                 Signals: signals_create starts an endpoint from a converged run you own, \
+                 signals_status and signals_list monitor it, signals_pause and signals_resume \
+                 hold and restart a live one, signals_stop ends it; every answer but \
+                 signals_stop's carries stream, the details to connect to the stream yourself, \
+                 since this server never reads it.",
             )
     }
 }
@@ -735,6 +866,13 @@ fn ok_json<T: serde::Serialize>(v: &T) -> Result<CallToolResult, McpError> {
     let s = serde_json::to_string_pretty(v)
         .map_err(|e| McpError::internal_error(e.to_string(), None))?;
     Ok(CallToolResult::success(vec![ContentBlock::text(s)]))
+}
+
+fn with_stream(platform: &Platform, endpoint: anyhow::Result<Value>) -> anyhow::Result<Value> {
+    endpoint.map(|mut endpoint| {
+        add_stream_connection(&platform.config.signals_url, &mut endpoint);
+        endpoint
+    })
 }
 
 fn respond<T: serde::Serialize>(r: anyhow::Result<T>) -> Result<CallToolResult, McpError> {
@@ -956,8 +1094,78 @@ mod tests {
     }
 
     #[test]
-    fn the_server_exposes_twenty_nine_tools() {
-        assert_eq!(AetelierMcp::tool_router().list_all().len(), 29);
+    fn the_server_exposes_thirty_five_tools() {
+        assert_eq!(AetelierMcp::tool_router().list_all().len(), 35);
+    }
+
+    #[test]
+    fn the_signals_reads_are_read_only_and_the_writes_are_not() {
+        let tools = AetelierMcp::tool_router().list_all();
+        let read_only = |name: &str| {
+            tools
+                .iter()
+                .find(|tool| tool.name == name)
+                .unwrap_or_else(|| panic!("no tool {name}"))
+                .annotations
+                .as_ref()
+                .and_then(|annotations| annotations.read_only_hint)
+                .unwrap_or(false)
+        };
+        assert!(read_only("signals_status"));
+        assert!(read_only("signals_list"));
+        assert!(!read_only("signals_create"));
+        assert!(!read_only("signals_pause"));
+        assert!(!read_only("signals_resume"));
+        assert!(!read_only("signals_stop"));
+    }
+
+    #[test]
+    fn a_create_call_sends_the_window_only_when_both_bounds_are_given() {
+        let body =
+            |arguments: Value| create_endpoint_body(serde_json::from_value(arguments).unwrap());
+        let replay = body(json!({
+            "mode": "replay",
+            "source_swarm_id": "run-1",
+            "t0_us": 1_000_000,
+            "t1_us": 2_000_000,
+        }));
+        assert_eq!(replay.mode, SignalMode::Replay);
+        assert_eq!(replay.source_swarm_id, "run-1");
+        assert_eq!(
+            replay.replay,
+            Some(ReplayWindow {
+                t0_us: 1_000_000,
+                t1_us: 2_000_000
+            })
+        );
+        let live = body(json!({ "mode": "live", "source_swarm_id": "run-1" }));
+        assert_eq!(live.mode, SignalMode::Live);
+        assert_eq!(live.replay, None);
+        let half = body(json!({ "mode": "replay", "source_swarm_id": "run-1", "t0_us": 1 }));
+        assert_eq!(half.replay, None);
+        assert!(serde_json::from_value::<SignalsCreateArgs>(
+            json!({ "mode": "forward", "source_swarm_id": "run-1" })
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn a_signals_call_with_an_id_that_is_not_one_path_segment_is_refused_before_any_request()
+    {
+        for name in [
+            "signals_status",
+            "signals_pause",
+            "signals_resume",
+            "signals_stop",
+        ] {
+            let result =
+                stdio_result(tool_call(name, json!({ "endpoint_id": "../endpoints" }))).await;
+            assert_eq!(
+                reply(&result),
+                refused("invalid id \"../endpoints\": must be a single non-empty path segment"),
+                "{name}"
+            );
+        }
     }
 
     #[test]
@@ -1357,7 +1565,7 @@ mod tests {
                 .unwrap(),
         )
         .await;
-        assert_eq!(list["tools"].as_array().map(Vec::len), Some(29));
+        assert_eq!(list["tools"].as_array().map(Vec::len), Some(35));
     }
 
     #[tokio::test]

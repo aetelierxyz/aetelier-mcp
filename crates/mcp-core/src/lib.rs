@@ -8,6 +8,7 @@ pub mod overseer;
 pub mod overwatch;
 pub mod payments;
 pub mod retry;
+pub mod signals;
 pub mod types;
 pub mod url;
 
@@ -20,6 +21,7 @@ pub use overseer::OverseerClient;
 pub use overwatch::OverwatchClient;
 pub use payments::PaymentsClient;
 pub use retry::Retry;
+pub use signals::{CreateEndpoint, ReplayWindow, SignalMode, SignalsClient};
 pub use types::{CatalogFilter, DataAgentSpec, Datatypes, FitParams, ForecastParams};
 
 use std::time::Duration;
@@ -37,6 +39,7 @@ pub struct Platform {
     pub clarion: ClarionClient,
     pub overplex: OverplexClient,
     pub payments: PaymentsClient,
+    pub signals: SignalsClient,
 }
 
 impl Platform {
@@ -53,6 +56,7 @@ impl Platform {
             clarion: ClarionClient::new(&config.overseer_url, &key),
             overplex: OverplexClient::new(&config.overplex_url, &key),
             payments: PaymentsClient::new(&config.payments_url).with_token(&key),
+            signals: SignalsClient::new(&config.signals_url, &key),
             config,
         }
     }
@@ -67,6 +71,7 @@ impl Platform {
             clarion: self.clarion.with_token(key),
             overplex: self.overplex.with_token(key),
             payments: self.payments.with_token(key),
+            signals: self.signals.with_token(key),
             config,
         }
     }
@@ -140,6 +145,25 @@ mod tests {
         assert!(keyed.has_api_key());
         assert_eq!(keyed.config.api_key, "caller-key");
         assert_eq!(keyed.config.overseer_url, base.config.overseer_url);
+    }
+
+    #[test]
+    fn signals_requests_go_to_the_signals_url_with_the_configured_or_the_callers_key() {
+        let sent = |platform: &Platform| {
+            let request = platform.signals.list_request().build().unwrap();
+            let bearer = request.headers()[reqwest::header::AUTHORIZATION]
+                .to_str()
+                .unwrap()
+                .to_string();
+            (request.url().as_str().to_string(), bearer)
+        };
+        let url = format!("{}/v1/endpoints", config::DEFAULT_SIGNALS_URL);
+        let stdio = unreachable_platform("configured-key");
+        assert_eq!(sent(&stdio), (url.clone(), "Bearer configured-key".into()));
+        assert_eq!(
+            sent(&stdio.with_api_key("caller-key")),
+            (url, "Bearer caller-key".into())
+        );
     }
 
     #[test]
