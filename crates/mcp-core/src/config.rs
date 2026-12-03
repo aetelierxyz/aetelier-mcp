@@ -1,4 +1,5 @@
 pub const DEFAULT_URL: &str = "https://aetelier.xyz";
+pub const DEFAULT_SIGNALS_URL: &str = "https://signals.aetelier.xyz";
 pub const DEFAULT_CLARION_DIR: &str = "clarion-records";
 
 #[derive(Clone, Debug)]
@@ -9,6 +10,7 @@ pub struct Config {
     pub overplex_url: String,
     pub payments_url: String,
     pub public_url: String,
+    pub signals_url: String,
     pub api_key: String,
     pub clarion_dir: String,
 }
@@ -38,6 +40,9 @@ impl Config {
             overplex_url: service_url("AETELIER_OVERPLEX_URL"),
             payments_url: service_url("AETELIER_PAYMENTS_URL"),
             public_url: service_url("AETELIER_PUBLIC_URL"),
+            signals_url: get("AETELIER_SIGNALS_URL")
+                .map(without_trailing_slash)
+                .unwrap_or_else(|| DEFAULT_SIGNALS_URL.into()),
             api_key: get("AETELIER_API_KEY").unwrap_or_default(),
             clarion_dir: get("AETELIER_CLARION_DIR").unwrap_or_else(|| DEFAULT_CLARION_DIR.into()),
         }
@@ -80,6 +85,7 @@ mod tests {
         ] {
             assert_eq!(url, DEFAULT_URL);
         }
+        assert_eq!(c.signals_url, DEFAULT_SIGNALS_URL);
         assert!(c.api_key.is_empty());
         assert_eq!(c.clarion_dir, DEFAULT_CLARION_DIR);
     }
@@ -91,6 +97,19 @@ mod tests {
         assert_eq!(c.overplex_url, "https://example.test");
         assert_eq!(c.payments_url, "https://example.test");
         assert_eq!(c.public_url, "https://example.test");
+    }
+
+    #[test]
+    fn the_base_url_does_not_move_the_signals_url() {
+        let c = config(&[("AETELIER_URL", "https://example.test")]);
+        assert_eq!(c.signals_url, DEFAULT_SIGNALS_URL);
+    }
+
+    #[test]
+    fn the_signals_url_overrides_its_default_and_loses_its_trailing_slash() {
+        let c = config(&[("AETELIER_SIGNALS_URL", " http://svc.test/ ")]);
+        assert_eq!(c.signals_url, "http://svc.test");
+        assert_eq!(c.overseer_url, DEFAULT_URL);
     }
 
     #[test]
@@ -116,8 +135,13 @@ mod tests {
 
     #[test]
     fn blank_values_fall_back_to_defaults() {
-        let c = config(&[("AETELIER_URL", "  "), ("AETELIER_API_KEY", " ")]);
+        let c = config(&[
+            ("AETELIER_URL", "  "),
+            ("AETELIER_API_KEY", " "),
+            ("AETELIER_SIGNALS_URL", " "),
+        ]);
         assert_eq!(c.overseer_url, DEFAULT_URL);
+        assert_eq!(c.signals_url, DEFAULT_SIGNALS_URL);
         assert!(c.api_key.is_empty());
     }
 
