@@ -12,7 +12,7 @@ data governance, and fit and serve quantitative models.
 
 ## Scope
 
-Seven domains, mapped to the services that already own them:
+Eight domains, mapped to the services that already own them:
 
 | Domain         | Backed by                | Capability                                            |
 | -------------- | ------------------------ | ----------------------------------------------------- |
@@ -21,12 +21,13 @@ Seven domains, mapped to the services that already own them:
 | Governance     | `aetelier-overseer` scoped proxy over `aetelier-overwatch` | deployable options, your catalog, per-stream completeness + quality, your recorded datasets |
 | Fit & serve    | `aetelier-overdex` server | list datasets, fit a Hawkes model, read it, forecast   |
 | Clarion        | gateway → `aetelier-overdex` server | request an attestation of a trace, status, verification report, record download |
-| Units          | `aetelier-overledger` payments | your balance, top-up limits, receipts, top-ups and ledger history with your key; prices, the x402 payment terms, the top-up status and the CLI steps to buy without one; never buys |
+| Swarms         | gateway → `aetelier-overdex` overmind server | quote, create, list, status, per-round metrics and abort of distributed-learning runs |
+| Units          | `aetelier-overledger` payments | your balance, top-up limits, receipts, top-ups and ledger history with your key; prices, the unit cost of each action, the x402 payment terms, the top-up status and the CLI steps to buy without one; never buys |
 | Signals        | `aetelier-overdex` overmind-stream | start, monitor, pause, resume, stop signal endpoints of your converged runs; never reads the stream |
 
 The server holds no state of its own; every tool is a thin HTTP call into a
 running service, made with the caller's API key where the service needs one;
-`buy_units`, `topup_pricing` and `list_cex_options` send none.
+`buy_units`, `topup_pricing`, `rates` and `list_cex_options` send none.
 
 > **Design boundary (for contributors).** This is a **client**. All models,
 > scoring, and pricing — Hawkes MLE, the colocation score, completeness/quality,
@@ -37,8 +38,8 @@ running service, made with the caller's API key where the service needs one;
 ## Workspace
 
 ```
-crates/mcp-core    typed clients for the platform services (config, overseer, overwatch, overdex, overplex, clarion, payments, signals)
-crates/mcp-server  the MCP server binary (aetelier-mcp) — rmcp 3.10, stdio or Streamable HTTP, 35 tools
+crates/mcp-core    typed clients for the platform services (config, overseer, overwatch, overdex, overmind, overplex, clarion, payments, signals)
+crates/mcp-server  the MCP server binary (aetelier-mcp) — rmcp 3.10, stdio or Streamable HTTP, 42 tools
 crates/mcp-agent   the agent binary (aetelier-mcp-agent) — LLM tool-use loop over a configured endpoint, or deterministic policy
 scripts/demo.sh    build + run the agent against the live platform
 Dockerfile         the hosted server image (aetelier-mcp serve)
@@ -52,7 +53,8 @@ Dockerfile         the hosted server image (aetelier-mcp serve)
 `governance_catalog` · `stream_scorecard` · `governance_datasets` ·
 `list_datasets` · `fit_pricing` · `fit_hawkes` · `list_fits` · `get_fit` · `forecast_fit` ·
 `clarion_request` · `clarion_status` · `clarion_report` · `clarion_download` ·
-`buy_units` · `topup_pricing` · `balance` · `topup_limits` · `receipt` · `topups` · `history` ·
+`swarm_quote` · `create_swarm` · `list_swarms` · `swarm_status` · `swarm_rounds` · `abort_swarm` ·
+`buy_units` · `topup_pricing` · `rates` · `balance` · `topup_limits` · `receipt` · `topups` · `history` ·
 `signals_create` · `signals_status` · `signals_list` · `signals_pause` · `signals_resume` · `signals_stop`
 
 `clarion_download` writes `attestation.json`, the released artifacts, `withheld.json`
@@ -92,6 +94,24 @@ limit out of range is refused before any request. A refusal by the service retur
 `ok: false` and `code: "API_KEY_MISSING"` with an error that names `AETELIER_API_KEY` over
 stdio and the bearer over HTTP.
 
+`rates` reads `GET /api/payments/catalog` without a key and returns `tokens_per_usd`,
+`action_rates` (the units one action costs, such as a collector-day, a fit or a swarm
+member-round), `bundles` and `signup_grant` as served, so an agent can cost a plan before
+it spends. It is read-only.
+
+The swarm tools call the swarm service with the caller's key. `create_swarm` sends the
+`spec` object as given to `POST /api/swarms?launch=sandbox`, so the platform runs the
+learners, and returns `swarm_id`, `status`, `admission` and `resolved_spec` as served. It
+spends compute units: the service refuses with `INSUFFICIENT_COMPUTE_TOKENS` while the
+balance is below the run's cost and debits that cost once, when the run converges.
+`swarm_quote` is read-only and creates nothing: it multiplies
+`action_rates.swarm_round_compute` from the catalog by `members` and `rounds_max`, the
+product the service checks the balance against, and with a key adds `balance_compute`,
+`affordable` and `short_by`. `list_swarms`, `swarm_status` and `swarm_rounds` (`limit` 1 to
+1000) are read-only and return the service's JSON as served; `abort_swarm` stops a running
+run, which is then not debited. A swarm id that is not one path segment or a limit out of range is refused before
+any request.
+
 ### Signals
 
 - What: signal endpoints over a converged run you own; frames stream over WebSocket.
@@ -125,16 +145,17 @@ one API key. The per-service URLs exist for running next to the services.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `AETELIER_API_KEY` | none | API key from the webapp (Settings → Security), sent as the bearer on every keyed stdio call; `buy_units`, `topup_pricing` and `list_cex_options` send none, and `balance`, `topup_limits`, `receipt`, `topups` and `history` answer `API_KEY_MISSING` without it |
+| `AETELIER_API_KEY` | none | API key from the webapp (Settings → Security), sent as the bearer on every keyed stdio call; `buy_units`, `topup_pricing`, `rates` and `list_cex_options` send none, and `balance`, `topup_limits`, `receipt`, `topups` and `history` answer `API_KEY_MISSING` without it |
 | `AETELIER_URL` | `https://aetelier.xyz` | Base URL of every service |
 | `AETELIER_OVERSEER_URL`, `AETELIER_OVERDEX_URL`, `AETELIER_OVERWATCH_URL`, `AETELIER_OVERPLEX_URL` | `AETELIER_URL` | Per-service override |
-| `AETELIER_PAYMENTS_URL` | `AETELIER_URL` | Base of the payments service: the catalog and top-up status `buy_units` and `topup_pricing` read with no key, and the reads sent with the key |
+| `AETELIER_OVERMIND_URL` | `AETELIER_URL` + `/overmind` | Base of the swarm service the swarm tools call |
+| `AETELIER_PAYMENTS_URL` | `AETELIER_URL` | Base of the payments service: the catalog and top-up status `buy_units`, `topup_pricing`, `rates` and `swarm_quote` read with no key, and the reads sent with the key |
 | `AETELIER_PUBLIC_URL` | `AETELIER_URL` | Base of the file URLs `clarion_download` returns over HTTP |
 | `AETELIER_SIGNALS_URL` | `https://signals.aetelier.xyz` | Signals service and base of `stream.url`; not moved by `AETELIER_URL`; must be reachable by the agent |
 | `AETELIER_CLARION_DIR` | `clarion-records` | Where `clarion_download` writes over stdio |
 | `AETELIER_MCP_LISTEN` | `127.0.0.1:8330` | Listen address of `aetelier-mcp serve` |
 | `AETELIER_MCP_ALLOWED_HOSTS` | `localhost,127.0.0.1,::1` | `Host` header values `aetelier-mcp serve` accepts |
-| `AETELIER_MCP_RETRY_ATTEMPTS` | `3` | Attempts per overseer, overdex, overwatch, Clarion, payments or signals request, at least 1 |
+| `AETELIER_MCP_RETRY_ATTEMPTS` | `3` | Attempts per overseer, overdex, overmind, overwatch, Clarion, payments or signals request, at least 1 |
 | `AETELIER_MCP_RETRY_BASE_MS` | `200` | Delay before the first retry, in milliseconds; it doubles for each retry after that |
 | `AETELIER_MCP_RETRY_MAX_MS` | `2000` | Longest backoff between two attempts, in milliseconds |
 | `AETELIER_MCP_RETRY_AFTER_MAX_MS` | `10000` | Longest `Retry-After` a read waits out before it retries, in milliseconds |

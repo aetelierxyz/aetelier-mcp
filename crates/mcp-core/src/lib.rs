@@ -3,6 +3,7 @@ pub mod colocation;
 pub mod config;
 pub mod error;
 pub mod overdex;
+pub mod overmind;
 pub mod overplex;
 pub mod overseer;
 pub mod overwatch;
@@ -16,6 +17,7 @@ pub use clarion::ClarionClient;
 pub use config::Config;
 pub use error::{BackendError, MissingApiKey, Topup};
 pub use overdex::OverdexClient;
+pub use overmind::OvermindClient;
 pub use overplex::OverplexClient;
 pub use overseer::OverseerClient;
 pub use overwatch::OverwatchClient;
@@ -36,6 +38,7 @@ pub struct Platform {
     pub overseer: OverseerClient,
     pub overwatch: OverwatchClient,
     pub overdex: OverdexClient,
+    pub overmind: OvermindClient,
     pub clarion: ClarionClient,
     pub overplex: OverplexClient,
     pub payments: PaymentsClient,
@@ -53,6 +56,7 @@ impl Platform {
             overseer: OverseerClient::new(&config.overseer_url, &key),
             overwatch: OverwatchClient::new(&config.overwatch_url),
             overdex: OverdexClient::new(&config.overdex_url, &key),
+            overmind: OvermindClient::new(&config.overmind_url, &key),
             clarion: ClarionClient::new(&config.overseer_url, &key),
             overplex: OverplexClient::new(&config.overplex_url, &key),
             payments: PaymentsClient::new(&config.payments_url).with_token(&key),
@@ -68,6 +72,7 @@ impl Platform {
             overseer: self.overseer.with_token(key),
             overwatch: self.overwatch.clone(),
             overdex: self.overdex.with_token(key),
+            overmind: self.overmind.with_token(key),
             clarion: self.clarion.with_token(key),
             overplex: self.overplex.with_token(key),
             payments: self.payments.with_token(key),
@@ -78,6 +83,30 @@ impl Platform {
 
     pub fn has_api_key(&self) -> bool {
         !self.config.api_key.is_empty()
+    }
+
+    pub async fn swarm_quote(&self, members: u64, rounds_max: u64) -> Value {
+        let catalog = match self.payments.catalog().await {
+            Ok(catalog) => catalog,
+            Err(error) => return payments::refusal(&error),
+        };
+        let Some(rate) = overmind::round_rate(&catalog) else {
+            return json!({
+                "ok": false,
+                "error": format!("the catalog serves no action_rates.{}", overmind::ROUND_RATE),
+            });
+        };
+        let balance = if self.has_api_key() {
+            self.payments
+                .account(&payments::AccountRead::Balance)
+                .await
+                .ok()
+                .as_ref()
+                .and_then(overmind::compute_balance)
+        } else {
+            None
+        };
+        overmind::quote(rate, members, rounds_max, balance)
     }
 
     pub async fn collector_health(&self, service_id: &str) -> anyhow::Result<Value> {
