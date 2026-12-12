@@ -16,7 +16,7 @@ pub const RATE_KEYS: [&str; 4] = ["tokens_per_usd", "action_rates", "bundles", "
 pub const TOPUP_STATES: [&str; 5] = ["open", "expired", "settling", "settled", "failed"];
 pub const TOPUPS_LIMIT_MAX: u32 = 100;
 pub const HISTORY_LIMIT_MAX: u32 = 200;
-pub const CLI_TAG: &str = "v0.0.3";
+pub const CLI_TAG: &str = "v0.0.4";
 pub const LEDGER_REPO: &str = "aetelierxyz/aetelier-ledger";
 pub const USDC_MINT: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 pub const NOT_PERFORMED: &str = "not_performed";
@@ -572,7 +572,7 @@ mod tests {
             commands(&g),
             [
                 "cd \"$(mktemp -d)\"",
-                "tag=v0.0.3",
+                "tag=v0.0.4",
                 "target=aarch64-apple-darwin",
                 "gh release download \"$tag\" -R aetelierxyz/aetelier-ledger -p \"aetelier-ledger-cli-$tag-$target.tar.gz\" -p SHA256SUMS",
                 "shasum -a 256 -c SHA256SUMS --ignore-missing",
@@ -1018,24 +1018,24 @@ mod tests {
             refusal(&BackendError::from_body("payments", status, body).into())
         };
         assert_eq!(
-            served(404, r#"{"code":"memo_not_found"}"#),
+            served(404, r#"{"code":"x402_memo_not_found"}"#),
             json!({
                 "ok": false,
                 "error": "payments answered HTTP 404",
                 "http_status": 404,
-                "code": "memo_not_found"
+                "code": "x402_memo_not_found"
             })
         );
         assert_eq!(
             served(
                 503,
-                r#"{"code":"topup_disabled","error":"x402 top-up is disabled on this service"}"#
+                r#"{"code":"x402_disabled","error":"x402 top-up is disabled on this service"}"#
             ),
             json!({
                 "ok": false,
                 "error": "payments answered HTTP 503: x402 top-up is disabled on this service",
                 "http_status": 503,
-                "code": "topup_disabled"
+                "code": "x402_disabled"
             })
         );
         assert_eq!(

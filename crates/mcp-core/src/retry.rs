@@ -297,7 +297,7 @@ mod tests {
                 reply(
                     "429 Too Many Requests",
                     Some("3600"),
-                    r#"{"code":"topup_user_cap_reached","error":"daily top-up cap reached"}"#,
+                    r#"{"code":"x402_user_cap_reached","error":"daily top-up cap reached"}"#,
                 ),
                 reply("200 OK", None, "{}"),
             ])
@@ -309,7 +309,7 @@ mod tests {
             assert!(started.elapsed() < Duration::from_secs(1));
             let refused = BackendError::from_response("payments", resp).await;
             assert_eq!(refused.retry_after, Some(3600));
-            assert_eq!(refused.code.as_deref(), Some("topup_user_cap_reached"));
+            assert_eq!(refused.code.as_deref(), Some("x402_user_cap_reached"));
             assert_eq!(
                 refused.to_string(),
                 "payments 429: daily top-up cap reached"
