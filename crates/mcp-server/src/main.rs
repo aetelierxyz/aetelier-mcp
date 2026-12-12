@@ -209,7 +209,7 @@ struct ClarionDownloadArgs {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct BuyUnitsArgs {
     #[schemars(
-        description = "Bundle sku from the payments catalog, such as data_100 or compute_1000"
+        description = "Bundle sku from the payments catalog, such as data_5000 or compute_25000"
     )]
     sku: String,
 }
@@ -295,6 +295,37 @@ fn create_endpoint_body(a: SignalsCreateArgs) -> CreateEndpoint {
             _ => None,
         },
     }
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct SwarmQuoteArgs {
+    #[schemars(description = "Learners in the run, the members of the spec")]
+    members: u64,
+    #[schemars(description = "Round cap of the run, the rounds_max of the spec")]
+    rounds_max: u64,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct CreateSwarmArgs {
+    #[schemars(
+        description = "SwarmSpec JSON object, sent as given. Required: mode (central or mesh), algorithm (consensus-cta, consensus-atc, gradient-tracking, push-sum, gradient-push, gradient-tracking-directed, apull-bpush or apull-bpush-receiver), dim, members (2 or more), step ({\"kind\":\"constant\",\"alpha\":0.05} or {\"kind\":\"diminishing\",\"a\":1.0,\"b\":0.75}), rounds_max, round_timeout_ms, disagreement_tol and objective ({\"kind\":\"synthetic_quadratic\",\"spread\":1.0}, {\"kind\":\"ridge\",\"seed\":42,\"samples_per_agent\":40,\"lambda\":0.1} or a profiled_hawkes objective over your recorded trades). Optional: topology ({\"kind\":\"complete\"} by default, {\"kind\":\"ring\",\"directed\":true}, edges, geo_k_nearest or geo_live)."
+    )]
+    spec: serde_json::Map<String, Value>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct SwarmIdArg {
+    #[schemars(description = "swarm_id from create_swarm or list_swarms")]
+    swarm_id: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct SwarmRoundsArgs {
+    #[schemars(description = "swarm_id from create_swarm or list_swarms")]
+    swarm_id: String,
+    #[serde(default)]
+    #[schemars(description = "Rounds to return, 1 to 1000; the server default is 1000")]
+    limit: Option<u32>,
 }
 
 #[tool_router]
@@ -818,6 +849,104 @@ impl AetelierMcp {
         respond(self.platform_for(&ctx).signals.delete(&a.endpoint_id).await)
     }
 
+    #[tool(
+        description = "Every unit price in one read, without an API key: action_rates (the units one action costs, such as a collector-day, a fit or a swarm member-round), tokens_per_usd, the bundles on sale and the signup grant, from GET /api/payments/catalog, as served. Buys and charges nothing.",
+        annotations(read_only_hint = true)
+    )]
+    async fn rates(&self) -> Result<CallToolResult, McpError> {
+        ok_json(&self.platform.payments.rates().await)
+    }
+
+    #[tool(
+        description = "What a swarm run costs before it is created: cost_compute is rate x members x rounds_max, with the rate read from action_rates.swarm_round_compute of the payments catalog. With an API key it adds balance_compute, affordable and short_by. Creates and charges nothing.",
+        annotations(read_only_hint = true)
+    )]
+    async fn swarm_quote(
+        &self,
+        Parameters(a): Parameters<SwarmQuoteArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        ok_json(
+            &self
+                .platform_for(&ctx)
+                .swarm_quote(a.members, a.rounds_max)
+                .await,
+        )
+    }
+
+    #[tool(
+        description = "Create a distributed-learning swarm run from a SwarmSpec and launch its learners on the platform (sandbox launch; the server caps members and refuses a spec above the cap). Spends compute units: refused with INSUFFICIENT_COMPUTE_TOKENS while the balance is below rate x members x rounds_max, and debited that amount once, when the run converges. Call swarm_quote first. Returns swarm_id, status, admission and resolved_spec as served; read progress with swarm_status and swarm_rounds."
+    )]
+    async fn create_swarm(
+        &self,
+        Parameters(a): Parameters<CreateSwarmArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let spec = Value::Object(a.spec);
+        respond(self.platform_for(&ctx).overmind.create_swarm(&spec).await)
+    }
+
+    #[tool(
+        description = "Your latest swarm runs, from GET /api/swarms with your API key, as served: swarm_id, status, terminal, reason, rounds_done against rounds_max, members and times.",
+        annotations(read_only_hint = true)
+    )]
+    async fn list_swarms(
+        &self,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        respond(self.platform_for(&ctx).overmind.list_swarms().await)
+    }
+
+    #[tool(
+        description = "One of your swarm runs by swarm_id, from GET /api/swarms/{swarm_id}, as served: status, terminal, reason, rounds_done against rounds_max, each member and the topology audit, which holds the resolved spec. Poll it until terminal is true.",
+        annotations(read_only_hint = true)
+    )]
+    async fn swarm_status(
+        &self,
+        Parameters(a): Parameters<SwarmIdArg>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        respond(
+            self.platform_for(&ctx)
+                .overmind
+                .get_swarm(&a.swarm_id)
+                .await,
+        )
+    }
+
+    #[tool(
+        description = "Per-round metrics of one of your swarm runs, from GET /api/swarms/{swarm_id}/rounds, as served: round, started_at, closed_at, missing members and disagreement. A limit outside 1 to 1000 is refused before any request.",
+        annotations(read_only_hint = true)
+    )]
+    async fn swarm_rounds(
+        &self,
+        Parameters(a): Parameters<SwarmRoundsArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        respond(
+            self.platform_for(&ctx)
+                .overmind
+                .rounds(&a.swarm_id, a.limit)
+                .await,
+        )
+    }
+
+    #[tool(
+        description = "Abort one of your running swarm runs by swarm_id, with POST /api/swarms/{swarm_id}/abort: its learners are told to stop. An aborted run is not debited."
+    )]
+    async fn abort_swarm(
+        &self,
+        Parameters(a): Parameters<SwarmIdArg>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        respond(
+            self.platform_for(&ctx)
+                .overmind
+                .abort_swarm(&a.swarm_id)
+                .await,
+        )
+    }
+
     async fn account_reply(
         &self,
         platform: Platform,
@@ -857,7 +986,9 @@ impl ServerHandler for AetelierMcp {
                  signals_status and signals_list monitor it, signals_pause and signals_resume \
                  hold and restart a live one, signals_stop ends it; every answer but \
                  signals_stop's carries stream, the details to connect to the stream yourself, \
-                 since this server never reads it.",
+                 since this server never reads it. \
+                 rates lists what each action costs in units; swarm_quote prices a swarm run \
+                 before create_swarm spends compute units.",
             )
     }
 }
@@ -1094,8 +1225,8 @@ mod tests {
     }
 
     #[test]
-    fn the_server_exposes_thirty_five_tools() {
-        assert_eq!(AetelierMcp::tool_router().list_all().len(), 35);
+    fn the_server_exposes_forty_two_tools() {
+        assert_eq!(AetelierMcp::tool_router().list_all().len(), 42);
     }
 
     #[test]
@@ -1565,7 +1696,7 @@ mod tests {
                 .unwrap(),
         )
         .await;
-        assert_eq!(list["tools"].as_array().map(Vec::len), Some(35));
+        assert_eq!(list["tools"].as_array().map(Vec::len), Some(42));
     }
 
     #[tokio::test]
@@ -1581,5 +1712,103 @@ mod tests {
         let health: Value = serde_json::from_str(text).unwrap();
         assert_ne!(health["api_key"], aetelier_mcp_core::NO_API_KEY);
         assert!(health["api_key"].as_str().unwrap().starts_with("error"));
+    }
+    const SWARM_READ_TOOLS: [&str; 5] = [
+        "rates",
+        "swarm_quote",
+        "list_swarms",
+        "swarm_status",
+        "swarm_rounds",
+    ];
+
+    async fn stdio_reply(name: &str, arguments: Value) -> Value {
+        reply(&stdio_result(tool_call(name, arguments)).await)
+    }
+
+    #[test]
+    fn the_rates_and_swarm_reads_are_read_only_and_the_spending_tools_are_not() {
+        let tools = AetelierMcp::tool_router().list_all();
+        let find = |name: &str| {
+            tools
+                .iter()
+                .find(|tool| tool.name == name)
+                .unwrap_or_else(|| panic!("no tool {name}"))
+        };
+        for name in SWARM_READ_TOOLS {
+            let annotations = find(name).annotations.as_ref().unwrap();
+            assert_eq!(annotations.read_only_hint, Some(true), "{name}");
+        }
+        for name in ["create_swarm", "abort_swarm"] {
+            let read_only = find(name)
+                .annotations
+                .as_ref()
+                .and_then(|annotations| annotations.read_only_hint);
+            assert_ne!(read_only, Some(true), "{name}");
+        }
+        let create = find("create_swarm")
+            .description
+            .as_deref()
+            .unwrap_or_default();
+        assert!(create.contains("Spends compute units"));
+        assert!(create.contains("swarm_quote"));
+    }
+
+    #[test]
+    fn create_swarm_takes_the_spec_as_a_json_object() {
+        let tools = AetelierMcp::tool_router().list_all();
+        let create = tools
+            .iter()
+            .find(|tool| tool.name == "create_swarm")
+            .unwrap();
+        let schema = serde_json::to_value(&create.input_schema).unwrap();
+        assert_eq!(schema["required"], json!(["spec"]));
+        assert_eq!(schema["properties"]["spec"]["type"], "object");
+    }
+
+    #[tokio::test]
+    async fn rates_and_a_quote_answer_a_refusal_when_payments_cannot_be_read() {
+        for (name, arguments) in [
+            ("rates", json!({})),
+            ("swarm_quote", json!({ "members": 4, "rounds_max": 500 })),
+        ] {
+            let reply = stdio_reply(name, arguments).await;
+            assert_eq!(reply["ok"], false, "{name}");
+            assert!(reply["error"].as_str().is_some(), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn swarm_arguments_are_checked_before_any_request() {
+        let rounds = stdio_reply("swarm_rounds", json!({ "swarm_id": "s1", "limit": 0 })).await;
+        assert_eq!(
+            rounds,
+            json!({ "ok": false, "error": "invalid limit 0: 1 to 1000" })
+        );
+        for name in ["swarm_status", "abort_swarm"] {
+            let reply = stdio_reply(name, json!({ "swarm_id": "a/b" })).await;
+            assert_eq!(reply["ok"], false, "{name}");
+            assert!(
+                reply["error"].as_str().unwrap().starts_with("invalid id"),
+                "{name}: {reply}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn create_swarm_reports_an_unreachable_service_without_echoing_the_key() {
+        let call = tool_call(
+            "create_swarm",
+            json!({ "spec": { "mode": "central", "members": 2 } }),
+        );
+        let result = rpc_result(
+            router()
+                .oneshot(mcp_post(call, Some("caller-secret")))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(!text.contains("caller-secret"));
+        assert_eq!(reply(&result)["ok"], false);
     }
 }

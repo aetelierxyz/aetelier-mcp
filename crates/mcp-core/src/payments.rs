@@ -12,6 +12,7 @@ pub const ENTITLEMENTS_PATH: &str = "/api/payments/entitlements";
 pub const LIMITS_PATH: &str = "/api/payments/limits";
 pub const TOPUPS_PATH: &str = "/api/payments/topups";
 pub const LEDGER_PATH: &str = "/api/payments/ledger";
+pub const RATE_KEYS: [&str; 4] = ["tokens_per_usd", "action_rates", "bundles", "signup_grant"];
 pub const TOPUP_STATES: [&str; 5] = ["open", "expired", "settling", "settled", "failed"];
 pub const TOPUPS_LIMIT_MAX: u32 = 100;
 pub const HISTORY_LIMIT_MAX: u32 = 200;
@@ -186,6 +187,19 @@ pub fn served(result: Result<Value>) -> Value {
     result.unwrap_or_else(|error| refusal(&error))
 }
 
+pub fn rates(catalog: Result<Value>) -> Value {
+    let catalog = match catalog {
+        Ok(catalog) => catalog,
+        Err(error) => return refusal(&error),
+    };
+    let mut reply = serde_json::Map::new();
+    reply.insert("ok".into(), Value::Bool(true));
+    for key in RATE_KEYS {
+        reply.insert(key.into(), catalog.get(key).cloned().unwrap_or(Value::Null));
+    }
+    Value::Object(reply)
+}
+
 pub fn pricing(catalog: Result<Value>, status: Result<Value>) -> Value {
     json!({ "catalog": served(catalog), "topup_status": served(status) })
 }
@@ -245,6 +259,10 @@ impl PaymentsClient {
 
     pub async fn topup_status(&self) -> Result<Value> {
         self.get(self.status_request()).await
+    }
+
+    pub async fn rates(&self) -> Value {
+        rates(self.catalog().await)
     }
 
     pub async fn pricing(&self) -> Value {
@@ -356,7 +374,9 @@ fn sku_error(error: String, valid_skus: Value) -> BuyReply {
 }
 
 fn invalid(sku: &str) -> String {
-    format!("invalid sku {sku:?}: 1 to {SKU_MAX_LEN} characters of [A-Za-z0-9_-], such as data_100")
+    format!(
+        "invalid sku {sku:?}: 1 to {SKU_MAX_LEN} characters of [A-Za-z0-9_-], such as data_5000"
+    )
 }
 
 pub fn cli_steps(sku: &str) -> Vec<CliStep> {
@@ -1083,6 +1103,43 @@ mod tests {
                     "code": "KEY_CHECK_UNAVAILABLE"
                 }
             })
+        );
+    }
+
+    #[test]
+    fn rates_keep_the_price_fields_of_the_catalog_and_drop_the_rest() {
+        let served = json!({
+            "tokens_per_usd": 100,
+            "action_rates": { "hawkes_fit_compute": 2, "swarm_round_compute": 1 },
+            "bundles": [
+                { "sku": "data_5000", "kind": "data", "units": 5000, "price_atomic": 50000000, "price_usdc": "50.0" }
+            ],
+            "plans": [{ "sku": "aetelier-base" }],
+            "packs": [],
+            "signup_grant": { "data": 100, "compute": 50, "networking": 0, "total": 150 }
+        });
+        assert_eq!(
+            rates(Ok(served.clone())),
+            json!({
+                "ok": true,
+                "tokens_per_usd": 100,
+                "action_rates": served["action_rates"],
+                "bundles": served["bundles"],
+                "signup_grant": served["signup_grant"]
+            })
+        );
+        let partial = rates(Ok(catalog()));
+        assert_eq!(partial["ok"], true);
+        assert_eq!(partial["action_rates"], Value::Null);
+        assert_eq!(partial["bundles"], catalog()["bundles"]);
+        assert!(partial.get("plans").is_none());
+    }
+
+    #[test]
+    fn rates_answer_the_refusal_when_the_catalog_cannot_be_read() {
+        assert_eq!(
+            rates(down()),
+            json!({ "ok": false, "error": "payments unreachable" })
         );
     }
 }

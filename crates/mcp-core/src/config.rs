@@ -1,11 +1,13 @@
 pub const DEFAULT_URL: &str = "https://aetelier.xyz";
 pub const DEFAULT_SIGNALS_URL: &str = "https://signals.aetelier.xyz";
 pub const DEFAULT_CLARION_DIR: &str = "clarion-records";
+pub const OVERMIND_PREFIX: &str = "/overmind";
 
 #[derive(Clone, Debug)]
 pub struct Config {
     pub overseer_url: String,
     pub overdex_url: String,
+    pub overmind_url: String,
     pub overwatch_url: String,
     pub overplex_url: String,
     pub payments_url: String,
@@ -36,6 +38,9 @@ impl Config {
         Self {
             overseer_url: service_url("AETELIER_OVERSEER_URL"),
             overdex_url: service_url("AETELIER_OVERDEX_URL"),
+            overmind_url: get("AETELIER_OVERMIND_URL")
+                .map(without_trailing_slash)
+                .unwrap_or_else(|| format!("{base}{OVERMIND_PREFIX}")),
             overwatch_url: service_url("AETELIER_OVERWATCH_URL"),
             overplex_url: service_url("AETELIER_OVERPLEX_URL"),
             payments_url: service_url("AETELIER_PAYMENTS_URL"),
@@ -86,6 +91,7 @@ mod tests {
             assert_eq!(url, DEFAULT_URL);
         }
         assert_eq!(c.signals_url, DEFAULT_SIGNALS_URL);
+        assert_eq!(c.overmind_url, "https://aetelier.xyz/overmind");
         assert!(c.api_key.is_empty());
         assert_eq!(c.clarion_dir, DEFAULT_CLARION_DIR);
     }
@@ -97,6 +103,17 @@ mod tests {
         assert_eq!(c.overplex_url, "https://example.test");
         assert_eq!(c.payments_url, "https://example.test");
         assert_eq!(c.public_url, "https://example.test");
+        assert_eq!(c.overmind_url, "https://example.test/overmind");
+    }
+
+    #[test]
+    fn the_overmind_url_overrides_the_gateway_prefix_for_swarms_only() {
+        let c = config(&[
+            ("AETELIER_URL", "https://example.test"),
+            ("AETELIER_OVERMIND_URL", " http://overmind.test:8230/ "),
+        ]);
+        assert_eq!(c.overmind_url, "http://overmind.test:8230");
+        assert_eq!(c.overdex_url, "https://example.test");
     }
 
     #[test]
