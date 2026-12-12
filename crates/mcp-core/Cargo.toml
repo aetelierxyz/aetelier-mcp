@@ -5,7 +5,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Typed clients over the live Aetelier platform (overseer, overdex, overwatch, overplex, clarion, payments) for the MCP layer."
+description = "Typed clients over the live Aetelier platform (overseer, overdex, overwatch, overplex, clarion, payments, signals) for the MCP layer."
 
 [dependencies]
 anyhow.workspace = true

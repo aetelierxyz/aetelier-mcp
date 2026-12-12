@@ -12,7 +12,7 @@ data governance, and fit and serve quantitative models.
 
 ## Scope
 
-Six domains, mapped to the services that already own them:
+Seven domains, mapped to the services that already own them:
 
 | Domain         | Backed by                | Capability                                            |
 | -------------- | ------------------------ | ----------------------------------------------------- |
@@ -22,6 +22,7 @@ Six domains, mapped to the services that already own them:
 | Fit & serve    | `aetelier-overdex` server | list datasets, fit a Hawkes model, read it, forecast   |
 | Clarion        | gateway → `aetelier-overdex` server | request an attestation of a trace, status, verification report, record download |
 | Units          | `aetelier-overledger` payments | your balance, top-up limits, receipts, top-ups and ledger history with your key; prices, the x402 payment terms, the top-up status and the CLI steps to buy without one; never buys |
+| Signals        | `aetelier-overdex` overmind-stream | start, monitor, pause, resume, stop signal endpoints of your converged runs; never reads the stream |
 
 The server holds no state of its own; every tool is a thin HTTP call into a
 running service, made with the caller's API key where the service needs one;
@@ -36,8 +37,8 @@ running service, made with the caller's API key where the service needs one;
 ## Workspace
 
 ```
-crates/mcp-core    typed clients for the platform services (config, overseer, overwatch, overdex, overplex, clarion, payments)
-crates/mcp-server  the MCP server binary (aetelier-mcp) — rmcp 3.10, stdio or Streamable HTTP, 29 tools
+crates/mcp-core    typed clients for the platform services (config, overseer, overwatch, overdex, overplex, clarion, payments, signals)
+crates/mcp-server  the MCP server binary (aetelier-mcp) — rmcp 3.10, stdio or Streamable HTTP, 35 tools
 crates/mcp-agent   the agent binary (aetelier-mcp-agent) — LLM tool-use loop over a configured endpoint, or deterministic policy
 scripts/demo.sh    build + run the agent against the live platform
 Dockerfile         the hosted server image (aetelier-mcp serve)
@@ -51,7 +52,8 @@ Dockerfile         the hosted server image (aetelier-mcp serve)
 `governance_catalog` · `stream_scorecard` · `governance_datasets` ·
 `list_datasets` · `fit_pricing` · `fit_hawkes` · `list_fits` · `get_fit` · `forecast_fit` ·
 `clarion_request` · `clarion_status` · `clarion_report` · `clarion_download` ·
-`buy_units` · `topup_pricing` · `balance` · `topup_limits` · `receipt` · `topups` · `history`
+`buy_units` · `topup_pricing` · `balance` · `topup_limits` · `receipt` · `topups` · `history` ·
+`signals_create` · `signals_status` · `signals_list` · `signals_pause` · `signals_resume` · `signals_stop`
 
 `clarion_download` writes `attestation.json`, the released artifacts, `withheld.json`
 and the operator's `window.json` to `<dir>/<record_id>/`, checks each file against its
@@ -90,6 +92,22 @@ limit out of range is refused before any request. A refusal by the service retur
 `ok: false` and `code: "API_KEY_MISSING"` with an error that names `AETELIER_API_KEY` over
 stdio and the bearer over HTTP.
 
+### Signals
+
+- What: signal endpoints over a converged run you own; frames stream over WebSocket.
+- `replay`: a past window `t0_us` to `t1_us`, at most 6 hours by default; one charge of 10 compute tokens.
+- `live`: new trades from your collectors; every venue a running collector binding that writes at least every 30 s, else a `VENUE_*` refusal; 10 compute tokens per UTC day, the first at creation; a day not charged pauses it (`insufficient_compute`).
+- Cap: 3 open endpoints per account, paused ones included; `ENDPOINT_CAP` above it.
+- Start: `signals_create` with `mode`, `source_swarm_id`, and `t0_us`, `t1_us` for `replay`.
+- Monitor: `signals_status` with `endpoint_id`; `signals_list` for every endpoint of your account.
+- Pause, resume: `signals_pause`, `signals_resume` with `endpoint_id`; live only; resume charges the current UTC day unless paid.
+- Stop: `signals_stop` with `endpoint_id`; final.
+- Connect: `stream.url` over WebSocket, subprotocol `aetelier.signals.v1`, header `Authorization: Bearer <API key>`, resume `?since_seq=<last seq>`; this server never reads the stream.
+- Without `since_seq`: a replay starts at its first frame, a live endpoint at its newest.
+- A replay stays on the stream 15 minutes after it ends, then `STREAM_EXPIRED`; its frames stay readable 7 days at `https://aetelier.xyz/api/convection/endpoints/{endpoint_id}/frames?from_us=&to_us=` (at most one day per read).
+- No answer from `signals_create`: check `signals_list` before calling it again.
+- Config: `AETELIER_SIGNALS_URL`.
+
 Backend errors come back as JSON (`{"ok":false,"error":...}`) rather than
 protocol errors, so an agent observes them and adapts — for example, loosening
 the fit tolerance after a non-converged Hawkes fit. A refusal by any service also carries
@@ -112,10 +130,11 @@ one API key. The per-service URLs exist for running next to the services.
 | `AETELIER_OVERSEER_URL`, `AETELIER_OVERDEX_URL`, `AETELIER_OVERWATCH_URL`, `AETELIER_OVERPLEX_URL` | `AETELIER_URL` | Per-service override |
 | `AETELIER_PAYMENTS_URL` | `AETELIER_URL` | Base of the payments service: the catalog and top-up status `buy_units` and `topup_pricing` read with no key, and the reads sent with the key |
 | `AETELIER_PUBLIC_URL` | `AETELIER_URL` | Base of the file URLs `clarion_download` returns over HTTP |
+| `AETELIER_SIGNALS_URL` | `https://signals.aetelier.xyz` | Signals service and base of `stream.url`; not moved by `AETELIER_URL`; must be reachable by the agent |
 | `AETELIER_CLARION_DIR` | `clarion-records` | Where `clarion_download` writes over stdio |
 | `AETELIER_MCP_LISTEN` | `127.0.0.1:8330` | Listen address of `aetelier-mcp serve` |
 | `AETELIER_MCP_ALLOWED_HOSTS` | `localhost,127.0.0.1,::1` | `Host` header values `aetelier-mcp serve` accepts |
-| `AETELIER_MCP_RETRY_ATTEMPTS` | `3` | Attempts per overseer, overdex, overwatch, Clarion or payments request, at least 1 |
+| `AETELIER_MCP_RETRY_ATTEMPTS` | `3` | Attempts per overseer, overdex, overwatch, Clarion, payments or signals request, at least 1 |
 | `AETELIER_MCP_RETRY_BASE_MS` | `200` | Delay before the first retry, in milliseconds; it doubles for each retry after that |
 | `AETELIER_MCP_RETRY_MAX_MS` | `2000` | Longest backoff between two attempts, in milliseconds |
 | `AETELIER_MCP_RETRY_AFTER_MAX_MS` | `10000` | Longest `Retry-After` a read waits out before it retries, in milliseconds |
@@ -124,9 +143,9 @@ A read (`GET`) is retried after a connection failure, a timeout or another reque
 and on HTTP 5xx or 429. A retry waits at least the `Retry-After` the answer carries; when
 that is longer than `AETELIER_MCP_RETRY_AFTER_MAX_MS`, the read is not retried and its
 refusal returns at once with `retry_after`. A write (`deploy_collector`, `collector_command`,
-`stop_collector`, `fit_hawkes`, `forecast_fit`, `clarion_request`) is retried only when the
-connection failed, never after a timeout, a 429 or a 5xx, so a write that may have reached
-the service is not sent twice.
+`stop_collector`, `fit_hawkes`, `forecast_fit`, `clarion_request`, `signals_create`,
+`signals_pause`, `signals_resume`, `signals_stop`) is retried only when the connection failed, never after a timeout, a 429
+or a 5xx, so a write that may have reached the service is not sent twice.
 
 ## Build
 
