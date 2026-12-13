@@ -70,7 +70,7 @@ Aetelier team, which hosts no wallet keys. The tool reads `GET /api/payments/cat
 and `GET /payments/topup/status` without a key and returns `purchase: "not_performed"`,
 `reason: "buying_is_local_only"`, that note, the sku's bundle (`kind`, `units`,
 `price_usdc`), the x402 payment terms as served, the top-up status, links to the
-agent recipe and the pricing page, and `cli_steps` for `aetelier-ledger-cli` v0.0.3:
+agent recipe and the pricing page, and `cli_steps` for `aetelier-ledger-cli` v0.0.4:
 install and verify it, `keygen`, fund the printed address with USDC on Solana mainnet,
 set the agent's own `AETELIER_API_KEY`, read `limits`, then
 `buy <sku> --network mainnet --yes`. An unknown or invalid sku returns `ok: false`, the
