@@ -970,7 +970,7 @@ impl ServerHandler for AetelierMcp {
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(
-                "Operate the Aetelier market-data platform with your API key: deploy and manage \
+                "Operate Aetelier — A Quant Research Infrastructure for Agents — with your API key: deploy and manage \
                  data collectors, query the exchange colocation oracle, audit data governance \
                  (completeness + quality), fit/serve Hawkes models, and request, check and \
                  download Clarion attestations of your traces. Backend errors come back as JSON \

@@ -1,9 +1,9 @@
 # aetelier-mcp
 
-MCP definitions for agentic interaction into the Aetelier Research Platform.
+MCP definitions for agentic interaction with Aetelier — A Quant Research Infrastructure for Agents.
 
 `aetelier-mcp` is a lightweight [Model Context Protocol](https://modelcontextprotocol.io)
-server that fronts the operational surface of the Aetelier market-data platform,
+server that fronts the operational surface of Aetelier — A Quant Research Infrastructure for Agents —
 plus a standalone agent that drives it from a natural-language task. Any MCP
 client reaches it with an Aetelier API key, either over stdio by launching the
 binary or over Streamable HTTP at the hosted endpoint `https://aetelier.xyz/mcp`,
