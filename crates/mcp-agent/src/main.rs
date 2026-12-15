@@ -8,8 +8,8 @@ use serde_json::{json, Value};
 use llm::Llm;
 use mcp_client::McpClient;
 
-const SYSTEM_PROMPT: &str = "You operate the Aetelier market-data platform through the provided \
-tools. Do the user's steps in order. Call one tool at a time and read its result before the next \
+const SYSTEM_PROMPT: &str = "You operate Aetelier — A Quant Research Infrastructure for Agents — through the \
+provided tools. Do the user's steps in order. Call one tool at a time and read its result before the next \
 step. Rules: to check data health call stream_scorecard (symbols may contain a slash like \
 BTC/USDT — pass it as-is). To fit a model, call fit_hawkes with a dataset_id from list_datasets, \
 preferring a dataset whose data_type is \"trades\". If a fit result says it did not converge, call \

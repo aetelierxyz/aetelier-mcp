@@ -8,7 +8,7 @@ FROM debian:bookworm-slim
 ARG TARGETARCH
 LABEL org.opencontainers.image.source="https://github.com/aetelierxyz/aetelier-mcp" \
       org.opencontainers.image.title="aetelier-mcp" \
-      org.opencontainers.image.description="aetelier-mcp: Model Context Protocol server for the Aetelier platform over Streamable HTTP" \
+      org.opencontainers.image.description="aetelier-mcp: Model Context Protocol server for Aetelier — A Quant Research Infrastructure for Agents — over Streamable HTTP" \
       org.opencontainers.image.licenses="Apache-2.0" \
       aetelier.component="aetelier-mcp" \
       aetelier.role="control-plane" \
