@@ -22,6 +22,18 @@ struct DeployRequest<'a> {
     managed: bool,
 }
 
+fn deploy_request<'a>(
+    spec: &DataAgentSpec,
+    kind: &'a str,
+    manifest_toml: &'a str,
+) -> DeployRequest<'a> {
+    DeployRequest {
+        kind,
+        manifest_toml,
+        managed: spec.managed,
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct CommandRequest<'a> {
     kind: &'a str,
@@ -51,11 +63,7 @@ impl OverseerClient {
 
     pub async fn deploy(&self, spec: &DataAgentSpec, kind: &str) -> Result<DeployResponse> {
         let manifest = build_market_manifest(spec);
-        let body = DeployRequest {
-            kind,
-            manifest_toml: &manifest,
-            managed: spec.managed,
-        };
+        let body = deploy_request(spec, kind, &manifest);
         self.send(self.http.post(self.url("/api/services")).json(&body), false)
             .await
     }
@@ -197,6 +205,8 @@ pub fn scorecard_path(exchange: &str, market_type: &str, symbol: &str, datatype:
     )
 }
 
+pub const MANIFEST_FLUSH_THRESHOLD: u32 = 300;
+
 pub fn build_market_manifest(spec: &DataAgentSpec) -> String {
     let dt = &spec.datatypes;
     let depth = dt.orderbook_depth.unwrap_or(50);
@@ -232,7 +242,7 @@ pub fn build_market_manifest(spec: &DataAgentSpec) -> String {
 
     m.push_str("[collect.sync]\n");
     m.push_str("sync_mode = \"on_trade\"\n");
-    m.push_str("flush_threshold = 36000\n\n");
+    m.push_str(&format!("flush_threshold = {MANIFEST_FLUSH_THRESHOLD}\n\n"));
     m.push_str("[collect.sync.update_frequency]\n");
     m.push_str("value = 100\n");
     m.push_str("unit = \"Millis\"\n\n");
@@ -296,6 +306,26 @@ mod tests {
         assert!(m.contains("market_type = \"spot\""));
         assert!(m.contains("[[workers]]"));
         assert!(m.contains("symbol = \"BTCUSDT\""));
+    }
+
+    #[test]
+    fn manifest_flushes_every_300_ticks() {
+        let m = build_market_manifest(&spec());
+        assert!(m.contains("\nflush_threshold = 300\n"), "{m}");
+        assert!(!m.contains("36000"), "{m}");
+    }
+
+    #[test]
+    fn deploy_request_forwards_managed() {
+        for managed in [true, false] {
+            let mut s = spec();
+            s.managed = managed;
+            let manifest = build_market_manifest(&s);
+            let body = serde_json::to_value(deploy_request(&s, "market", &manifest)).unwrap();
+            assert_eq!(body["managed"], managed);
+            assert_eq!(body["kind"], "market");
+            assert_eq!(body["manifest_toml"], manifest);
+        }
     }
 
     #[test]
