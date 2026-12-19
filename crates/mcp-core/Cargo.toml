@@ -9,6 +9,7 @@ description = "Typed clients over the live Aetelier platform (overseer, overdex,
 
 [dependencies]
 anyhow.workspace = true
+aetelier-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 reqwest.workspace = true

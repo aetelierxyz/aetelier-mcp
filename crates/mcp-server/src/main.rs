@@ -30,8 +30,9 @@ use aetelier_mcp_core::payments::{self, AccountRead, HistoryQuery, TopupsQuery};
 use aetelier_mcp_core::signals::{add_stream_connection, add_stream_connections};
 use aetelier_mcp_core::{
     colocation, BackendError, CatalogFilter, Config, CreateEndpoint, DataAgentSpec, Datatypes,
-    FitParams, ForecastParams, MissingApiKey, Platform, ReplayWindow, SignalMode,
+    FitParams, ForecastParams, MissingApiKey, Platform, ReplayWindow, SignalMode, SyncSpec,
 };
+use aetelier_types::config::markets::market_config::{GridFrequency, SyncMode};
 
 const DEFAULT_LISTEN: &str = "127.0.0.1:8330";
 const DEFAULT_ALLOWED_HOSTS: &str = "localhost,127.0.0.1,::1";
@@ -74,6 +75,15 @@ struct DeployCollectorArgs {
     #[schemars(description = "Collect trades (default true).")]
     trades: Option<bool>,
     #[serde(default)]
+    #[schemars(description = "Collect liquidations (default false).")]
+    liquidations: Option<bool>,
+    #[serde(default)]
+    #[schemars(description = "Collect funding rates (default false).")]
+    funding_rates: Option<bool>,
+    #[serde(default)]
+    #[schemars(description = "Collect open interest (default false).")]
+    open_interest: Option<bool>,
+    #[serde(default)]
     #[schemars(
         description = "\"market\" (default): a synchronized MarketWorker that reads [collect.sync]. \"data\": a raw DataWorker with no sync grid."
     )]
@@ -83,22 +93,73 @@ struct DeployCollectorArgs {
         description = "true: the platform spawns and owns the agent (paid tier; the free tier is refused with TIER_TOO_LOW). false (default): bring-your-own; returns the agent JWT to run your own agent container."
     )]
     managed: Option<bool>,
+    #[serde(default)]
+    #[schemars(
+        description = "kind \"market\" only. Which event drives the sync grid clock: \"on_trade\" (default), \"on_orderbook\", \"on_liquidation\" (needs liquidations true) or \"on_time\". \"on_slot\" is Solana-only and refused here."
+    )]
+    sync_mode: Option<SyncMode>,
+    #[serde(default)]
+    #[schemars(
+        description = "kind \"market\" only. Sync grid spacing: value at least 1 and unit \"Nanos\", \"Micros\", \"Millis\" or \"Secs\" (default 100 Millis)."
+    )]
+    update_frequency: Option<GridFrequency>,
+    #[serde(default)]
+    #[schemars(
+        description = "kind \"market\" only. Grid ticks buffered before each Parquet flush, 1 to 2000 (default 300)."
+    )]
+    flush_threshold: Option<u32>,
 }
 
 const DEFAULT_COLLECTOR_KIND: &str = "market";
 const INVALID_ARGUMENT: &str = "INVALID_ARGUMENT";
 const ONE_SYMBOL_PER_COLLECTOR: &str =
     "invalid symbols: each collector runs a single symbol; pass exactly one and deploy one collector per symbol";
+const SLOT_SYNC_REFUSED: &str =
+    "invalid sync_mode: \"on_slot\" is Solana-only and cannot be deployed through deploy_collector";
+const SYNC_ARGS_NEED_MARKET: &str =
+    "invalid arguments: sync_mode, update_frequency and flush_threshold apply to kind \"market\" only";
+const FLUSH_THRESHOLD_RANGE: &str = "invalid flush_threshold: 1 to 2000";
+const LIQUIDATION_SYNC_NEEDS_LIQUIDATIONS: &str =
+    "invalid sync_mode: \"on_liquidation\" needs liquidations true";
+const FLUSH_THRESHOLD_MAX: u32 = 2000;
 
 fn deploy_plan(a: DeployCollectorArgs) -> Result<(DataAgentSpec, String), Value> {
     if a.symbols.len() != 1 {
         return Err(invalid_argument(ONE_SYMBOL_PER_COLLECTOR));
     }
+    let kind = a.kind.unwrap_or_else(|| DEFAULT_COLLECTOR_KIND.into());
     let datatypes = Datatypes {
         orderbook: a.orderbook.unwrap_or(true),
         orderbook_depth: a.orderbook_depth.or(Some(50)),
         trades: a.trades.unwrap_or(true),
-        ..Default::default()
+        liquidations: a.liquidations.unwrap_or(false),
+        funding_rates: a.funding_rates.unwrap_or(false),
+        open_interest: a.open_interest.unwrap_or(false),
+    };
+    let sync_args_given =
+        a.sync_mode.is_some() || a.update_frequency.is_some() || a.flush_threshold.is_some();
+    let sync = if kind == DEFAULT_COLLECTOR_KIND {
+        let defaults = SyncSpec::default();
+        let sync = SyncSpec {
+            sync_mode: a.sync_mode.unwrap_or(defaults.sync_mode),
+            update_frequency: a.update_frequency.unwrap_or(defaults.update_frequency),
+            flush_threshold: a.flush_threshold.unwrap_or(defaults.flush_threshold),
+        };
+        if sync.sync_mode == SyncMode::OnSlot {
+            return Err(invalid_argument(SLOT_SYNC_REFUSED));
+        }
+        if !(1..=FLUSH_THRESHOLD_MAX).contains(&sync.flush_threshold) {
+            return Err(invalid_argument(FLUSH_THRESHOLD_RANGE));
+        }
+        if sync.sync_mode == SyncMode::OnLiquidation && !datatypes.liquidations {
+            return Err(invalid_argument(LIQUIDATION_SYNC_NEEDS_LIQUIDATIONS));
+        }
+        Some(sync)
+    } else {
+        if sync_args_given {
+            return Err(invalid_argument(SYNC_ARGS_NEED_MARKET));
+        }
+        None
     };
     let spec = DataAgentSpec {
         exchange: a.exchange,
@@ -108,8 +169,8 @@ fn deploy_plan(a: DeployCollectorArgs) -> Result<(DataAgentSpec, String), Value>
         output_dir: None,
         managed: a.managed.unwrap_or(false),
         region: a.region,
+        sync,
     };
-    let kind = a.kind.unwrap_or_else(|| DEFAULT_COLLECTOR_KIND.into());
     Ok((spec, kind))
 }
 
@@ -1910,5 +1971,184 @@ mod tests {
                 "{symbols}"
             );
         }
+    }
+
+    fn deploy_reply(arguments: Value) -> Value {
+        match deploy_plan(deploy_args(arguments)) {
+            Ok(_) => json!({ "ok": true }),
+            Err(refused) => refused,
+        }
+    }
+
+    fn resolve<'a>(schema: &'a Value, node: &'a Value) -> &'a Value {
+        match node["$ref"].as_str() {
+            Some(reference) => {
+                let name = reference.rsplit('/').next().unwrap();
+                resolve(schema, &schema["$defs"][name])
+            }
+            None => node,
+        }
+    }
+
+    fn strings(schema: &Value, node: &Value, out: &mut Vec<String>) {
+        let node = resolve(schema, node);
+        if let Some(s) = node["const"].as_str() {
+            out.push(s.to_owned());
+        }
+        if let Some(items) = node["enum"].as_array() {
+            out.extend(items.iter().filter_map(|i| i.as_str().map(str::to_owned)));
+        }
+        for key in ["anyOf", "oneOf"] {
+            if let Some(items) = node[key].as_array() {
+                for item in items {
+                    strings(schema, item, out);
+                }
+            }
+        }
+    }
+
+    fn deploy_schema() -> Value {
+        let tools = AetelierMcp::tool_router().list_all();
+        let deploy = tools
+            .iter()
+            .find(|tool| tool.name == "deploy_collector")
+            .unwrap();
+        serde_json::to_value(&deploy.input_schema).unwrap()
+    }
+
+    #[test]
+    fn deploy_collector_schema_lists_the_sync_modes_and_a_grid_minimum_of_one() {
+        let schema = deploy_schema();
+        let properties = &schema["properties"];
+        let mut modes = Vec::new();
+        strings(&schema, &properties["sync_mode"], &mut modes);
+        modes.sort();
+        assert_eq!(
+            modes,
+            vec![
+                "on_liquidation",
+                "on_orderbook",
+                "on_slot",
+                "on_time",
+                "on_trade"
+            ]
+        );
+        let mut frequency = resolve(&schema, &properties["update_frequency"]);
+        if let Some(items) = frequency["anyOf"].as_array() {
+            frequency = items
+                .iter()
+                .map(|item| resolve(&schema, item))
+                .find(|item| item["properties"].is_object())
+                .unwrap();
+        }
+        assert_eq!(
+            frequency["properties"]["value"]["minimum"],
+            json!(1),
+            "{schema}"
+        );
+        for name in [
+            "liquidations",
+            "funding_rates",
+            "open_interest",
+            "flush_threshold",
+        ] {
+            assert!(properties[name].is_object(), "{name}");
+        }
+    }
+
+    #[test]
+    fn deploy_collector_carries_sync_args_and_datatype_flags() {
+        let (spec, kind) = deploy_plan(deploy_args(json!({
+            "exchange": "bybit",
+            "symbols": ["BTCUSDT"],
+            "sync_mode": "on_liquidation",
+            "update_frequency": { "value": 250, "unit": "Millis" },
+            "flush_threshold": 2000,
+            "liquidations": true,
+            "funding_rates": true,
+            "open_interest": true
+        })))
+        .unwrap();
+        assert_eq!(kind, "market");
+        let sync = spec.sync.unwrap();
+        assert_eq!(sync.sync_mode, SyncMode::OnLiquidation);
+        assert_eq!(sync.update_frequency.value, 250);
+        assert_eq!(sync.flush_threshold, 2000);
+        assert!(spec.datatypes.liquidations);
+        assert!(spec.datatypes.funding_rates);
+        assert!(spec.datatypes.open_interest);
+    }
+
+    #[test]
+    fn deploy_collector_defaults_the_grid_and_leaves_it_out_for_data() {
+        let (spec, _) = deploy_plan(deploy_args(
+            json!({ "exchange": "binance", "symbols": ["BTCUSDT"] }),
+        ))
+        .unwrap();
+        assert_eq!(spec.sync, Some(SyncSpec::default()));
+        assert!(!spec.datatypes.liquidations);
+        let (spec, kind) = deploy_plan(deploy_args(
+            json!({ "exchange": "binance", "symbols": ["BTCUSDT"], "kind": "data" }),
+        ))
+        .unwrap();
+        assert_eq!(kind, "data");
+        assert_eq!(spec.sync, None);
+    }
+
+    #[test]
+    fn deploy_collector_refuses_invalid_sync_arguments() {
+        let base = |extra: Value| {
+            let mut arguments = json!({ "exchange": "bybit", "symbols": ["BTCUSDT"] });
+            for (key, value) in extra.as_object().unwrap() {
+                arguments[key] = value.clone();
+            }
+            deploy_reply(arguments)
+        };
+        let refused =
+            |error: &str| json!({ "ok": false, "error": error, "code": "INVALID_ARGUMENT" });
+        assert_eq!(
+            base(json!({ "sync_mode": "on_slot" })),
+            refused(SLOT_SYNC_REFUSED)
+        );
+        for extra in [
+            json!({ "kind": "data", "sync_mode": "on_trade" }),
+            json!({ "kind": "data", "update_frequency": { "value": 1, "unit": "Secs" } }),
+            json!({ "kind": "data", "flush_threshold": 300 }),
+        ] {
+            assert_eq!(
+                base(extra.clone()),
+                refused(SYNC_ARGS_NEED_MARKET),
+                "{extra}"
+            );
+        }
+        for flush in [0, 2001] {
+            assert_eq!(
+                base(json!({ "flush_threshold": flush })),
+                refused(FLUSH_THRESHOLD_RANGE),
+                "{flush}"
+            );
+        }
+        for extra in [
+            json!({ "sync_mode": "on_liquidation" }),
+            json!({ "sync_mode": "on_liquidation", "liquidations": false }),
+        ] {
+            assert_eq!(
+                base(extra.clone()),
+                refused(LIQUIDATION_SYNC_NEEDS_LIQUIDATIONS),
+                "{extra}"
+            );
+        }
+        for flush in [1, 2000] {
+            assert_eq!(
+                base(json!({ "flush_threshold": flush })),
+                json!({ "ok": true })
+            );
+        }
+        assert!(serde_json::from_value::<DeployCollectorArgs>(json!({
+            "exchange": "bybit",
+            "symbols": ["BTCUSDT"],
+            "update_frequency": { "value": 0, "unit": "Millis" }
+        }))
+        .is_err());
     }
 }

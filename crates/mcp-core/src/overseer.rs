@@ -240,12 +240,20 @@ pub fn build_market_manifest(spec: &DataAgentSpec) -> String {
     m.push_str("[collect.datatypes.open_interest]\n");
     m.push_str(&format!("enabled = {}\n\n", dt.open_interest));
 
-    m.push_str("[collect.sync]\n");
-    m.push_str("sync_mode = \"on_trade\"\n");
-    m.push_str(&format!("flush_threshold = {MANIFEST_FLUSH_THRESHOLD}\n\n"));
-    m.push_str("[collect.sync.update_frequency]\n");
-    m.push_str("value = 100\n");
-    m.push_str("unit = \"Millis\"\n\n");
+    if let Some(sync) = &spec.sync {
+        m.push_str("[collect.sync]\n");
+        m.push_str(&format!(
+            "sync_mode = \"{}\"\n",
+            toml_basic(&wire_name(&sync.sync_mode))
+        ));
+        m.push_str(&format!("flush_threshold = {}\n\n", sync.flush_threshold));
+        m.push_str("[collect.sync.update_frequency]\n");
+        m.push_str(&format!("value = {}\n", sync.update_frequency.value));
+        m.push_str(&format!(
+            "unit = \"{}\"\n\n",
+            toml_basic(&wire_name(&sync.update_frequency.unit))
+        ));
+    }
 
     m.push_str("[[collect.output]]\n");
     m.push_str("type = \"parquet\"\n");
@@ -259,6 +267,13 @@ pub fn build_market_manifest(spec: &DataAgentSpec) -> String {
     }
 
     m
+}
+
+fn wire_name<T: Serialize>(value: &T) -> String {
+    match serde_json::to_value(value) {
+        Ok(Value::String(name)) => name,
+        _ => String::new(),
+    }
 }
 
 fn toml_basic(s: &str) -> String {
@@ -284,7 +299,8 @@ fn toml_basic(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::Datatypes;
+    use crate::types::{Datatypes, SyncSpec};
+    use aetelier_types::config::markets::market_config::{GridFrequency, SyncMode, TimeUnit};
 
     fn spec() -> DataAgentSpec {
         DataAgentSpec {
@@ -295,6 +311,7 @@ mod tests {
             output_dir: None,
             managed: true,
             region: None,
+            sync: Some(SyncSpec::default()),
         }
     }
 
@@ -325,6 +342,93 @@ mod tests {
             assert_eq!(body["managed"], managed);
             assert_eq!(body["kind"], "market");
             assert_eq!(body["manifest_toml"], manifest);
+        }
+    }
+
+    #[test]
+    fn manifest_writes_each_sync_mode_by_its_wire_name() {
+        for (mode, wire) in [
+            (SyncMode::OnOrderbook, "on_orderbook"),
+            (SyncMode::OnTrade, "on_trade"),
+            (SyncMode::OnLiquidation, "on_liquidation"),
+            (SyncMode::OnTime, "on_time"),
+        ] {
+            let mut s = spec();
+            s.sync = Some(SyncSpec {
+                sync_mode: mode,
+                ..SyncSpec::default()
+            });
+            let m = build_market_manifest(&s);
+            assert!(m.contains(&format!("\nsync_mode = \"{wire}\"\n")), "{m}");
+        }
+    }
+
+    #[test]
+    fn manifest_writes_a_custom_grid_and_flush() {
+        let mut s = spec();
+        s.sync = Some(SyncSpec {
+            sync_mode: SyncMode::OnTime,
+            update_frequency: GridFrequency {
+                value: 5,
+                unit: TimeUnit::Secs,
+            },
+            flush_threshold: 1200,
+        });
+        let m = build_market_manifest(&s);
+        assert!(
+            m.contains("[collect.sync]\nsync_mode = \"on_time\"\nflush_threshold = 1200\n"),
+            "{m}"
+        );
+        assert!(
+            m.contains("[collect.sync.update_frequency]\nvalue = 5\nunit = \"Secs\"\n"),
+            "{m}"
+        );
+    }
+
+    #[test]
+    fn manifest_default_grid_is_on_trade_every_100_millis() {
+        let m = build_market_manifest(&spec());
+        assert!(
+            m.contains("sync_mode = \"on_trade\"\nflush_threshold = 300\n"),
+            "{m}"
+        );
+        assert!(m.contains("value = 100\nunit = \"Millis\"\n"), "{m}");
+    }
+
+    #[test]
+    fn a_data_manifest_has_no_sync_section() {
+        let mut s = spec();
+        s.sync = None;
+        let m = build_market_manifest(&s);
+        assert!(!m.contains("[collect.sync"), "{m}");
+        assert!(m.contains("[[workers]]"), "{m}");
+    }
+
+    #[test]
+    fn manifest_carries_every_datatype_flag() {
+        let mut s = spec();
+        s.datatypes = Datatypes {
+            orderbook: false,
+            orderbook_depth: Some(25),
+            trades: false,
+            liquidations: true,
+            funding_rates: true,
+            open_interest: true,
+        };
+        let m = build_market_manifest(&s);
+        for (table, enabled) in [
+            ("orderbook", false),
+            ("trades", false),
+            ("liquidations", true),
+            ("funding_rates", true),
+            ("open_interest", true),
+        ] {
+            assert!(
+                m.contains(&format!(
+                    "[collect.datatypes.{table}]\nenabled = {enabled}\n"
+                )),
+                "{table}: {m}"
+            );
         }
     }
 
