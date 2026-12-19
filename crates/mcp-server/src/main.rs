@@ -55,7 +55,7 @@ struct DeployCollectorArgs {
     )]
     exchange: String,
     #[schemars(
-        description = "Symbols to collect — one worker each. Use the venue's native form\n(e.g. binance \"BTCUSDT\", coinbase \"BTC-USD\", kraken \"BTC/USD\")."
+        description = "Exactly one symbol: each collector runs a single symbol; deploy one collector per symbol. Use the venue's native form\n(e.g. binance \"BTCUSDT\", coinbase \"BTC-USD\", kraken \"BTC/USD\")."
     )]
     symbols: Vec<String>,
     #[serde(default)]
@@ -74,8 +74,47 @@ struct DeployCollectorArgs {
     #[schemars(description = "Collect trades (default true).")]
     trades: Option<bool>,
     #[serde(default)]
-    #[schemars(description = "\"data\" (default, synchronized + parquet) or \"market\" (raw).")]
+    #[schemars(
+        description = "\"market\" (default): a synchronized MarketWorker that reads [collect.sync]. \"data\": a raw DataWorker with no sync grid."
+    )]
     kind: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "true: the platform spawns and owns the agent (paid tier; the free tier is refused with TIER_TOO_LOW). false (default): bring-your-own; returns the agent JWT to run your own agent container."
+    )]
+    managed: Option<bool>,
+}
+
+const DEFAULT_COLLECTOR_KIND: &str = "market";
+const INVALID_ARGUMENT: &str = "INVALID_ARGUMENT";
+const ONE_SYMBOL_PER_COLLECTOR: &str =
+    "invalid symbols: each collector runs a single symbol; pass exactly one and deploy one collector per symbol";
+
+fn deploy_plan(a: DeployCollectorArgs) -> Result<(DataAgentSpec, String), Value> {
+    if a.symbols.len() != 1 {
+        return Err(invalid_argument(ONE_SYMBOL_PER_COLLECTOR));
+    }
+    let datatypes = Datatypes {
+        orderbook: a.orderbook.unwrap_or(true),
+        orderbook_depth: a.orderbook_depth.or(Some(50)),
+        trades: a.trades.unwrap_or(true),
+        ..Default::default()
+    };
+    let spec = DataAgentSpec {
+        exchange: a.exchange,
+        symbols: a.symbols,
+        market_type: a.market_type.unwrap_or_else(|| "spot".into()),
+        datatypes,
+        output_dir: None,
+        managed: a.managed.unwrap_or(false),
+        region: a.region,
+    };
+    let kind = a.kind.unwrap_or_else(|| DEFAULT_COLLECTOR_KIND.into());
+    Ok((spec, kind))
+}
+
+fn invalid_argument(error: &str) -> Value {
+    json!({ "ok": false, "error": error, "code": INVALID_ARGUMENT })
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -368,29 +407,17 @@ impl AetelierMcp {
     }
 
     #[tool(
-        description = "Register a remote (bring-your-own) market-data collector on an exchange. Returns service_id, binding_id and the agent JWT for running your own agent container against the gateway."
+        description = "Deploy a market-data collector for one symbol on an exchange. With managed false (default) it registers a bring-your-own collector and returns service_id, binding_id and the agent JWT for running your own agent container against the gateway; with managed true the platform spawns and owns the agent (paid tier)."
     )]
     async fn deploy_collector(
         &self,
         Parameters(a): Parameters<DeployCollectorArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        let datatypes = Datatypes {
-            orderbook: a.orderbook.unwrap_or(true),
-            orderbook_depth: a.orderbook_depth.or(Some(50)),
-            trades: a.trades.unwrap_or(true),
-            ..Default::default()
+        let (spec, kind) = match deploy_plan(a) {
+            Ok(plan) => plan,
+            Err(refused) => return ok_json(&refused),
         };
-        let spec = DataAgentSpec {
-            exchange: a.exchange,
-            symbols: a.symbols,
-            market_type: a.market_type.unwrap_or_else(|| "spot".into()),
-            datatypes,
-            output_dir: None,
-            managed: false,
-            region: a.region,
-        };
-        let kind = a.kind.unwrap_or_else(|| "data".into());
         respond(self.platform_for(&ctx).overseer.deploy(&spec, &kind).await)
     }
 
@@ -1810,5 +1837,78 @@ mod tests {
         let text = result["content"][0]["text"].as_str().unwrap();
         assert!(!text.contains("caller-secret"));
         assert_eq!(reply(&result)["ok"], false);
+    }
+
+    fn deploy_args(arguments: Value) -> DeployCollectorArgs {
+        serde_json::from_value(arguments).unwrap()
+    }
+
+    #[test]
+    fn deploy_collector_defaults_to_a_bring_your_own_market_worker() {
+        let (spec, kind) = deploy_plan(deploy_args(
+            json!({ "exchange": "binance", "symbols": ["BTCUSDT"] }),
+        ))
+        .unwrap();
+        assert_eq!(kind, "market");
+        assert!(!spec.managed);
+        assert_eq!(spec.symbols, vec!["BTCUSDT".to_string()]);
+    }
+
+    #[test]
+    fn deploy_collector_forwards_managed_and_an_explicit_kind() {
+        let (spec, kind) = deploy_plan(deploy_args(json!({
+            "exchange": "binance",
+            "symbols": ["BTCUSDT"],
+            "managed": true,
+            "kind": "data"
+        })))
+        .unwrap();
+        assert!(spec.managed);
+        assert_eq!(kind, "data");
+    }
+
+    #[test]
+    fn deploy_collector_schema_describes_kind_managed_and_one_symbol() {
+        let tools = AetelierMcp::tool_router().list_all();
+        let deploy = tools
+            .iter()
+            .find(|tool| tool.name == "deploy_collector")
+            .unwrap();
+        let schema = serde_json::to_value(&deploy.input_schema).unwrap();
+        let properties = &schema["properties"];
+        let kind = properties["kind"]["description"].as_str().unwrap();
+        assert!(kind.starts_with("\"market\" (default)"), "{kind}");
+        assert!(kind.contains("\"data\": a raw DataWorker"), "{kind}");
+        let managed = properties["managed"]["description"].as_str().unwrap();
+        assert!(managed.contains("TIER_TOO_LOW"), "{managed}");
+        assert!(managed.contains("false (default)"), "{managed}");
+        let symbols = properties["symbols"]["description"].as_str().unwrap();
+        assert!(symbols.starts_with("Exactly one symbol"), "{symbols}");
+        let required = schema["required"].as_array().unwrap();
+        assert!(!required.contains(&json!("managed")));
+        assert!(!required.contains(&json!("kind")));
+        let description = deploy.description.as_deref().unwrap();
+        assert!(!description.starts_with("Register a remote (bring-your-own)"));
+        assert!(description.contains("managed true"), "{description}");
+    }
+
+    #[tokio::test]
+    async fn deploy_collector_refuses_anything_but_one_symbol_before_any_request() {
+        for symbols in [json!([]), json!(["BTCUSDT", "ETHUSDT"])] {
+            let reply = stdio_reply(
+                "deploy_collector",
+                json!({ "exchange": "binance", "symbols": symbols }),
+            )
+            .await;
+            assert_eq!(
+                reply,
+                json!({
+                    "ok": false,
+                    "error": ONE_SYMBOL_PER_COLLECTOR,
+                    "code": "INVALID_ARGUMENT"
+                }),
+                "{symbols}"
+            );
+        }
     }
 }
