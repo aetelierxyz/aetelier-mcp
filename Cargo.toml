@@ -20,6 +20,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 rmcp = { version = "3.10", features = ["server", "transport-io", "transport-streamable-http-server"] }
 axum = "0.8"
 aetelier-mcp-core = { path = "crates/mcp-core" }
+aetelier-types = { version = "0.1.5", features = ["schemars"] }
 
 [profile.release]
 opt-level = 2

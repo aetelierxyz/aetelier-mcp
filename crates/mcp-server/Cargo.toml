@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 aetelier-mcp-core.workspace = true
+aetelier-types.workspace = true
 rmcp.workspace = true
 axum.workspace = true
 serde.workspace = true

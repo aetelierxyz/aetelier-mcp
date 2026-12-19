@@ -1,4 +1,7 @@
+use aetelier_types::config::markets::market_config::{GridFrequency, SyncMode, TimeUnit};
 use serde::{Deserialize, Serialize};
+
+use crate::overseer::MANIFEST_FLUSH_THRESHOLD;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Datatypes {
@@ -32,6 +35,27 @@ pub struct DataAgentSpec {
     pub output_dir: Option<String>,
     pub managed: bool,
     pub region: Option<String>,
+    pub sync: Option<SyncSpec>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncSpec {
+    pub sync_mode: SyncMode,
+    pub update_frequency: GridFrequency,
+    pub flush_threshold: u32,
+}
+
+impl Default for SyncSpec {
+    fn default() -> Self {
+        Self {
+            sync_mode: SyncMode::OnTrade,
+            update_frequency: GridFrequency {
+                value: 100,
+                unit: TimeUnit::Millis,
+            },
+            flush_threshold: MANIFEST_FLUSH_THRESHOLD,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
