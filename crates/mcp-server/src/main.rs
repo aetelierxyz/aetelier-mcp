@@ -30,7 +30,8 @@ use aetelier_mcp_core::payments::{self, AccountRead, HistoryQuery, TopupsQuery};
 use aetelier_mcp_core::signals::{add_stream_connection, add_stream_connections};
 use aetelier_mcp_core::{
     colocation, BackendError, CatalogFilter, Config, CreateEndpoint, DataAgentSpec, Datatypes,
-    FitParams, ForecastParams, MissingApiKey, Platform, ReplayWindow, SignalMode, SyncSpec,
+    FitParams, ForecastParams, InstrumentFilter, MissingApiKey, Platform, ReplayWindow, SignalMode,
+    SyncSpec,
 };
 use aetelier_types::config::markets::market_config::{GridFrequency, SyncMode};
 
@@ -56,7 +57,7 @@ struct DeployCollectorArgs {
     )]
     exchange: String,
     #[schemars(
-        description = "Exactly one symbol: each collector runs a single symbol; deploy one collector per symbol. Use the venue's native form\n(e.g. binance \"BTCUSDT\", coinbase \"BTC-USD\", kraken \"BTC/USD\")."
+        description = "Exactly one symbol: each collector runs a single symbol; deploy one collector per symbol. Pass BASE/QUOTE (e.g. \"USDT/BRL\") or the exchange spelling (e.g. binance \"USDTBRL\", okx \"USDT-BRL\"). Find listed pairs with search_instruments."
     )]
     symbols: Vec<String>,
     #[serde(default)]
@@ -197,6 +198,24 @@ struct ColocationArgs {
         description = "Optional exchange filter; omit for all exchanges (ranked by score)."
     )]
     exchange: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct InstrumentArgs {
+    #[serde(default)]
+    #[schemars(
+        description = "Text to match: a currency (\"brl\"), a pair (\"usdt/brl\") or the exchange spelling (\"usdtbrl\", \"usdt-brl\"). Case does not matter. Omit to list the venue's pairs."
+    )]
+    q: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Exchange id, lowercase; omit for all exchanges.")]
+    venue: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "\"spot\" or \"perpetual\"; omit for both.")]
+    market_type: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Most rows to return, 1 to 500 (default 50).")]
+    limit: Option<u32>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -468,7 +487,7 @@ impl AetelierMcp {
     }
 
     #[tool(
-        description = "Deploy a market-data collector for one symbol on an exchange. With managed false (default) it registers a bring-your-own collector and returns service_id, binding_id and the agent JWT for running your own agent container against the gateway; with managed true the platform spawns and owns the agent (paid tier)."
+        description = "Deploy a market-data collector for one listed pair on an exchange, given as BASE/QUOTE or in the exchange spelling. A pair the exchange does not list is refused; one that is listed but not trading deploys and returns warnings. With managed false (default) it registers a bring-your-own collector and returns service_id, binding_id and the agent JWT for running your own agent container against the gateway; with managed true the platform spawns and owns the agent (paid tier)."
     )]
     async fn deploy_collector(
         &self,
@@ -558,13 +577,31 @@ impl AetelierMcp {
     }
 
     #[tool(
-        description = "List every deployable CEX option: the 12 supported venues with their native symbol format (with example), market types, valid orderbook depths and datatype availability. Consult this before deploy_collector."
+        description = "List every deployable CEX option: the supported venues with their native symbol format (with example), market types, valid orderbook depths and datatype availability. Consult this before deploy_collector, and search_instruments for the pairs each venue lists."
     )]
     async fn list_cex_options(
         &self,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         respond(self.platform_for(&ctx).overwatch.collector_options().await)
+    }
+
+    #[tool(
+        description = "Search the pairs the supported exchanges list, refreshed daily: pair (BASE/QUOTE), exchange symbol, market type, status and whether it is trading. Pass a returned pair or symbol to deploy_collector.",
+        annotations(read_only_hint = true)
+    )]
+    async fn search_instruments(
+        &self,
+        Parameters(a): Parameters<InstrumentArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let f = InstrumentFilter {
+            venue: a.venue,
+            market_type: a.market_type,
+            q: a.q,
+            limit: a.limit,
+        };
+        respond(self.platform_for(&ctx).overseer.instruments(&f).await)
     }
 
     #[tool(
@@ -1313,8 +1350,8 @@ mod tests {
     }
 
     #[test]
-    fn the_server_exposes_forty_two_tools() {
-        assert_eq!(AetelierMcp::tool_router().list_all().len(), 42);
+    fn the_server_exposes_forty_three_tools() {
+        assert_eq!(AetelierMcp::tool_router().list_all().len(), 43);
     }
 
     #[test]
@@ -1784,7 +1821,7 @@ mod tests {
                 .unwrap(),
         )
         .await;
-        assert_eq!(list["tools"].as_array().map(Vec::len), Some(42));
+        assert_eq!(list["tools"].as_array().map(Vec::len), Some(43));
     }
 
     #[tokio::test]
@@ -1951,6 +1988,28 @@ mod tests {
         let description = deploy.description.as_deref().unwrap();
         assert!(!description.starts_with("Register a remote (bring-your-own)"));
         assert!(description.contains("managed true"), "{description}");
+    }
+
+    #[test]
+    fn search_instruments_is_a_read_only_tool_named_by_deploy_collector() {
+        let tools = AetelierMcp::tool_router().list_all();
+        let tool = |name: &str| tools.iter().find(|tool| tool.name == name).unwrap();
+        let search = tool("search_instruments");
+        let hint = search.annotations.as_ref().and_then(|a| a.read_only_hint);
+        assert_eq!(hint, Some(true));
+        let schema = serde_json::to_value(&search.input_schema).unwrap();
+        for name in ["q", "venue", "market_type", "limit"] {
+            assert!(
+                schema["properties"][name]["description"].is_string(),
+                "{name}"
+            );
+        }
+        let schema = serde_json::to_value(&tool("deploy_collector").input_schema).unwrap();
+        let symbols = schema["properties"]["symbols"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(symbols.contains("BASE/QUOTE"), "{symbols}");
+        assert!(symbols.contains("search_instruments"), "{symbols}");
     }
 
     #[tokio::test]
