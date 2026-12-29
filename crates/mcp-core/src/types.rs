@@ -87,6 +87,14 @@ pub struct ForecastParams {
     pub seed: Option<u64>,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct InstrumentFilter {
+    pub venue: Option<String>,
+    pub market_type: Option<String>,
+    pub q: Option<String>,
+    pub limit: Option<u32>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct CatalogFilter {
     pub exchange: Option<String>,

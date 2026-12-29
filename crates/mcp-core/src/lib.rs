@@ -24,7 +24,9 @@ pub use overwatch::OverwatchClient;
 pub use payments::PaymentsClient;
 pub use retry::Retry;
 pub use signals::{CreateEndpoint, ReplayWindow, SignalMode, SignalsClient};
-pub use types::{CatalogFilter, DataAgentSpec, Datatypes, FitParams, ForecastParams, SyncSpec};
+pub use types::{
+    CatalogFilter, DataAgentSpec, Datatypes, FitParams, ForecastParams, InstrumentFilter, SyncSpec,
+};
 
 use std::time::Duration;
 

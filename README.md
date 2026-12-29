@@ -39,7 +39,7 @@ running service, made with the caller's API key where the service needs one;
 
 ```
 crates/mcp-core    typed clients for the platform services (config, overseer, overwatch, overdex, overmind, overplex, clarion, payments, signals)
-crates/mcp-server  the MCP server binary (aetelier-mcp) — rmcp 3.10, stdio or Streamable HTTP, 42 tools
+crates/mcp-server  the MCP server binary (aetelier-mcp) — rmcp 3.10, stdio or Streamable HTTP, 43 tools
 crates/mcp-agent   the agent binary (aetelier-mcp-agent) — LLM tool-use loop over a configured endpoint, or deterministic policy
 scripts/demo.sh    build + run the agent against the live platform
 Dockerfile         the hosted server image (aetelier-mcp serve)
@@ -48,7 +48,7 @@ Dockerfile         the hosted server image (aetelier-mcp serve)
 ## Tools
 
 `platform_health` ·
-`list_cex_options` · `list_collectors` · `deploy_collector` · `collector_status` · `collector_health` · `collector_command` · `stop_collector` ·
+`list_cex_options` · `search_instruments` · `list_collectors` · `deploy_collector` · `collector_status` · `collector_health` · `collector_command` · `stop_collector` ·
 `query_colocation` ·
 `governance_catalog` · `stream_scorecard` · `governance_datasets` ·
 `list_datasets` · `fit_pricing` · `fit_hawkes` · `list_fits` · `get_fit` · `forecast_fit` ·

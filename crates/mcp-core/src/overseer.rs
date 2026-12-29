@@ -4,7 +4,7 @@ use serde_json::Value;
 
 use crate::error::BackendError;
 use crate::retry::Retry;
-use crate::types::{CatalogFilter, DataAgentSpec};
+use crate::types::{CatalogFilter, DataAgentSpec, InstrumentFilter};
 use crate::url::{id_seg, seg};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -13,6 +13,8 @@ pub struct DeployResponse {
     pub binding_id: String,
     pub gateway_url: String,
     pub token: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -145,6 +147,24 @@ impl OverseerClient {
             self.http
                 .get(self.url("/api/collectors/live"))
                 .query(&query),
+            true,
+        )
+        .await
+    }
+
+    pub async fn instruments(&self, f: &InstrumentFilter) -> Result<Value> {
+        let limit = f.limit.map(|limit| limit.to_string());
+        let query: Vec<(&str, &str)> = [
+            ("venue", &f.venue),
+            ("market_type", &f.market_type),
+            ("q", &f.q),
+            ("limit", &limit),
+        ]
+        .into_iter()
+        .filter_map(|(key, value)| value.as_deref().map(|v| (key, v)))
+        .collect();
+        self.send(
+            self.http.get(self.url("/api/instruments")).query(&query),
             true,
         )
         .await
@@ -299,6 +319,18 @@ fn toml_basic(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_deploy_answer_keeps_its_warnings_and_omits_none() {
+        let mut body = serde_json::json!({
+            "service_id": "s", "binding_id": "b", "gateway_url": "g", "token": "t"
+        });
+        let quiet: DeployResponse = serde_json::from_value(body.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&quiet).unwrap(), body);
+        body["warnings"] = serde_json::json!(["not trading"]);
+        let warned: DeployResponse = serde_json::from_value(body.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&warned).unwrap(), body);
+    }
     use crate::types::{Datatypes, SyncSpec};
     use aetelier_types::config::markets::market_config::{GridFrequency, SyncMode, TimeUnit};
 
